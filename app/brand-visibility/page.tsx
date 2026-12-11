@@ -48,6 +48,7 @@ type Report = {
   topic_error?: string | null
   brand_lookup_responses?: number
   capped?: boolean
+  retired_probes?: string[]
   tracked_count?: number
   looked_up_count?: number
   probe?: ProbeBlock | null
@@ -81,7 +82,7 @@ const MODELS = [{ id: 'chat_gpt', label: 'ChatGPT' }, { id: 'google', label: 'Go
 const PROBES = [
   { id: 'perplexity', label: 'Perplexity', cost: 0.0053 },
   { id: 'claude', label: 'Claude', cost: 0.0682 },
-  { id: 'grok', label: 'Grok', cost: 0.2754 },
+  // Grok removed 2026-12-11: $0.2754 a prompt, 52x Perplexity, no unique signal.
 ]
 const inp = 'w-full h-9 border border-gray-200 rounded-md px-3 text-sm text-gray-800 outline-none focus:ring-1 focus:ring-gray-400 bg-white placeholder-gray-300'
 const btnDark = 'text-sm px-4 h-9 rounded-md bg-zinc-900 text-white font-medium disabled:opacity-40'
@@ -657,6 +658,11 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
         <button className={btnDark} disabled={running} onClick={onRerun} style={{ marginLeft: 'auto' }}>{running ? 'Running…' : '▶ Re-run'}</button>
       </div>
 
+      {(report.retired_probes || []).length > 0 && (
+        <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '8px 12px', borderRadius: 8, lineHeight: 1.55 }}>
+          This campaign still lists {(report.retired_probes || []).join(', ')}, which {(report.retired_probes || []).length === 1 ? 'is' : 'are'} no longer offered. Nothing was run or billed for {(report.retired_probes || []).length === 1 ? 'it' : 'them'}. Edit the campaign to clear the selection.
+        </div>
+      )}
       {report.capped && (
         <div style={{ fontSize: 12, color: '#64748b', background: '#f8fafc', border: '1px solid #e2e8f0', padding: '8px 12px', borderRadius: 8, lineHeight: 1.55 }}>
           All {report.tracked_count} brands are scored. The first {report.looked_up_count} also got a paid lookup in the observed index, which is where the per-run cost sits. The rest are matched inside answers already fetched, which is free and changes nothing about how they are scored on the probe side.

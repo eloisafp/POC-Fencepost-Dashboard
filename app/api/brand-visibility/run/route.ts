@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server'
 import { supabaseServer } from '../../../../lib/keyword-pipeline/server'
 import { getBalance, searchMentions, type MentionItem } from '../../../../lib/dataforseo/server'
-import { runProbes, type ProbeResponse } from '../../../../lib/brand-visibility/probe'
+import { runProbes, PROBE_PLATFORMS, type ProbeResponse } from '../../../../lib/brand-visibility/probe'
 
 // POST { campaign_id } -> full Brand Visibility report + saved snapshot
 //
@@ -278,7 +278,12 @@ export async function POST(req: NextRequest) {
     // ---- Direct probes (OpenRouter) -------------------------------------
     // Separate source, separate numbers. These say what a model answers when
     // we ask it, not how often anyone asks. Never folded into `sov`.
-    const probeIds: string[] = Array.isArray(c.probes) ? c.probes : []
+    // A campaign saved before a platform was retired still names it. runProbes
+    // drops unknown ids, which would otherwise look like the platform ran and
+    // found nothing, so report them instead.
+    const savedProbeIds: string[] = Array.isArray(c.probes) ? c.probes : []
+    const retiredProbes = savedProbeIds.filter(id => !PROBE_PLATFORMS.some(p => p.id === id))
+    const probeIds = savedProbeIds.filter(id => PROBE_PLATFORMS.some(p => p.id === id))
     const allPrompts: string[] = (Array.isArray(c.prompts) ? c.prompts : []).filter(Boolean)
     let probe: Record<string, unknown> | null = null
     const pDom = new Map<string, number>()
@@ -429,6 +434,7 @@ export async function POST(req: NextRequest) {
       topic_error: topicError,
       brand_lookup_responses: responses.length,
       capped,
+      retired_probes: retiredProbes,
       tracked_count: brands.length,
       looked_up_count: lookupBrands.length,
       probe,

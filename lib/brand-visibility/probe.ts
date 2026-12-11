@@ -36,9 +36,11 @@ export const PROBE_PLATFORMS: ProbePlatform[] = [
   // tokens it spends the whole budget reasoning and returns empty content while
   // still billing. Same trap that broke GBP Posting. Do not lower maxTokens.
   { id: 'claude', label: 'Claude', model: 'anthropic/claude-sonnet-5.5', maxTokens: 4000, plugins: [{ id: 'web', max_results: 5 }], costPerPrompt: 0.0682 },
-  // Expensive: it ignores max_results and bills the retrieved content as input
-  // tokens. 52x Perplexity. Surface the cost before anyone ticks this box.
-  { id: 'grok', label: 'Grok', model: 'x-ai/grok-4.7', maxTokens: 1200, plugins: [{ id: 'web', max_results: 5 }], costPerPrompt: 0.2754 },
+  // Grok was removed on 2026-12-11. It ignores max_results and bills the
+  // retrieved content as input tokens, which measured at $0.2754 a prompt, 52x
+  // Perplexity: a 20-prompt run cost $5.51 on Grok alone. It answered no
+  // question the other two could not. If it is ever reinstated, price it again
+  // first, and surface the per-run total before the box can be ticked.
 ]
 
 export const probePlatform = (id: string) => PROBE_PLATFORMS.find(p => p.id === id)
