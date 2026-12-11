@@ -15,9 +15,123 @@
 // service dropped from the site may be a positioning change worth knowing
 // about, or an intake form nobody updated.
 
-import { crawlSite, type CrawlResult } from '../seo-assessment/crawl'
+// Self-contained on purpose. An earlier version imported the SEO Assessment
+// crawler, which lives only on the local branch, so the deployed build could
+// not compile. This module only needs titles, headings and a little text, so
+// it carries its own small crawler rather than coupling the two modules.
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
+const UA = 'Mozilla/5.0 (compatible; FencepostBrandVisibility/1.0)'
+
+export type CrawledPage = {
+  url: string
+  kind: 'home' | 'service' | 'location' | 'about' | 'contact' | 'other'
+  title: string | null
+  h1s: string[]
+  text_excerpt: string
+}
+export type CrawlResult = {
+  base_url: string
+  pages: CrawledPage[]
+  nav_links: string[]
+  warnings: string[]
+}
+
+const stripTags = (html: string) =>
+  html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+const classify = (url: string): CrawledPage['kind'] => {
+  const p = url.toLowerCase()
+  if (/\/(contact)/.test(p)) return 'contact'
+  if (/\/(about|our-story|who-we-are)/.test(p)) return 'about'
+  if (/\/(areas?-we-serve|service-areas?|locations?|cities)/.test(p)) return 'location'
+  if (/\/(services?|products?|what-we-do|solutions|monuments?|insulation|landscape|masonry|supply)/.test(p)) return 'service'
+  return 'other'
+}
+
+async function getPage(url: string): Promise<{ html: string; finalUrl: string } | null> {
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'text/html,*/*;q=0.8' }, redirect: 'follow' })
+    if (!res.ok) return null
+    const ct = res.headers.get('content-type') || ''
+    if (!/html/i.test(ct)) return null
+    return { html: (await res.text()).slice(0, 400_000), finalUrl: res.url || url }
+  } catch { return null }
+}
+
+function parsePage(url: string, html: string): CrawledPage {
+  const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim() || null
+  const h1s = [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)].map(m => stripTags(m[1])).filter(Boolean).slice(0, 4)
+  const h2s = [...html.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/gi)].map(m => stripTags(m[1])).filter(Boolean).slice(0, 12)
+  const body = stripTags(html)
+  return {
+    url,
+    kind: classify(url),
+    title,
+    h1s: h1s.length ? h1s : h2s.slice(0, 2),
+    // Headings carry the service names; body text carries the places served.
+    text_excerpt: (h2s.length ? 'Sections: ' + h2s.join(' | ') + '. ' : '') + body.slice(0, 1600),
+  }
+}
+
+// Breadth-first over same-host links, biased toward pages that look like
+// services or service areas, capped hard so one campaign edit never turns into
+// a site-wide crawl.
+export async function crawlSiteLite(websiteUrl: string, maxPages = 12): Promise<CrawlResult> {
+  const warnings: string[] = []
+  const base = String(websiteUrl || '').replace(/\/+$/, '')
+  const home = await getPage(base)
+  if (!home) {
+    return { base_url: base, pages: [], nav_links: [], warnings: ['Homepage could not be fetched'] }
+  }
+  const origin = home.finalUrl.replace(/^(https?:\/\/[^/]+).*$/, '$1')
+  const host = origin.replace(/^https?:\/\//, '').replace(/^www\./, '')
+
+  const homePage = parsePage(home.finalUrl, home.html)
+  homePage.kind = 'home'
+  const pages: CrawledPage[] = [homePage]
+
+  const hrefs = [...home.html.matchAll(/<a[^>]+href=["']([^"']+)["']/gi)].map(m => m[1])
+  const seen = new Set<string>([home.finalUrl.replace(/\/+$/, '')])
+  const queue: string[] = []
+  const navLinks: string[] = []
+
+  for (const h of hrefs) {
+    if (/^(mailto:|tel:|javascript:|#)/i.test(h)) continue
+    let abs: string
+    try { abs = new URL(h, origin).toString().split('#')[0].replace(/\/+$/, '') } catch { continue }
+    const aHost = abs.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0]
+    if (aHost !== host) continue
+    if (/\.(jpg|jpeg|png|gif|svg|webp|pdf|zip|mp4|css|js)$/i.test(abs)) continue
+    if (seen.has(abs)) continue
+    seen.add(abs)
+    navLinks.push(abs.replace(origin, '') || '/')
+    queue.push(abs)
+  }
+
+  const rank = (u: string) => {
+    const k = classify(u)
+    return k === 'service' ? 0 : k === 'location' ? 1 : k === 'about' ? 2 : k === 'contact' ? 3 : 4
+  }
+  queue.sort((a, b) => rank(a) - rank(b))
+
+  for (const u of queue.slice(0, maxPages - 1)) {
+    const got = await getPage(u)
+    if (!got) { warnings.push(`Could not fetch ${u}`); continue }
+    pages.push(parsePage(u, got.html))
+  }
+  if (queue.length > maxPages - 1) warnings.push(`Crawl stopped at ${maxPages} pages; ${queue.length - (maxPages - 1)} same-site links were not read.`)
+
+  return { base_url: origin, pages, nav_links: navLinks.slice(0, 60), warnings }
+}
 
 export type DerivedService = { name: string; source: 'intake' | 'website' | 'both' }
 export type DerivedPrompt = { text: string; service: string; location: string | null }
@@ -54,7 +168,7 @@ export async function fetchIntakeText(url: string): Promise<{ text: string; erro
 // Compact the crawl into something worth paying tokens for: what each page is
 // and what it says it does. Service and location pages carry the signal.
 function summariseCrawl(crawl: CrawlResult): string {
-  const pick = (kinds: string[], n: number) => crawl.pages.filter(p => kinds.includes(p.kind) && p.ok).slice(0, n)
+  const pick = (kinds: string[], n: number) => crawl.pages.filter(p => kinds.includes(p.kind)).slice(0, n)
   const lines: string[] = [`Site: ${crawl.base_url}`]
   const home = crawl.pages.find(p => p.kind === 'home')
   if (home) {
@@ -180,7 +294,9 @@ export async function derivePromptPlan(opts: {
 
 export async function crawlForPrompts(websiteUrl: string): Promise<{ crawl: CrawlResult | null; error: string | null }> {
   try {
-    return { crawl: await crawlSite(websiteUrl), error: null }
+    const crawl = await crawlSiteLite(websiteUrl)
+    if (crawl.pages.length === 0) return { crawl: null, error: crawl.warnings[0] || 'Website crawl returned nothing' }
+    return { crawl, error: null }
   } catch (e: any) {
     return { crawl: null, error: e?.message || 'Website crawl failed' }
   }
