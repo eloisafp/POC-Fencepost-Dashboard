@@ -13,6 +13,7 @@ type Campaign = {
   brand_domain: string | null
   competitors: Competitor[]
   models: string[]
+  probes: string[]
   country: string
   niche: string | null
   prompts: string[]
@@ -30,10 +31,33 @@ type Report = {
   cited_pages: { url: string; responses: number; isClient: boolean }[]
   ai_responses: AiResponse[]
   capped?: boolean
+  probe?: ProbeBlock | null
 }
 type RunSnapshot = { id: number; client_sov: number | null; total_mentions: number | null; created_at: string }
+type ProbeBlock = {
+  error?: string
+  platforms: string[]
+  prompts_used: number
+  capped?: boolean
+  cost: number
+  failures: number
+  appearance: { brand: string; isClient: boolean; appearances: number; rate: number }[]
+  total_appearances: number
+  responses_count: number
+  cited_domains: { domain: string; responses: number; isClient: boolean }[]
+  responses: { question: string; platform: string; client_mentioned: boolean; brands: string[]; citations: Source[] }[]
+}
 
-const MODELS = [{ id: 'chat_gpt', label: 'ChatGPT' }, { id: 'google', label: 'Google AI' }]
+// Observed: DataForSEO LLM Mentions. Real prompts people asked, with AI search
+// volume. 'google' always returns model_name 'google_ai_overview', hence the label.
+const MODELS = [{ id: 'chat_gpt', label: 'ChatGPT' }, { id: 'google', label: 'Google AI Overview' }]
+// Probes: we send the prompt ourselves via OpenRouter. No volume data. Costs are
+// measured per prompt, live 2026-12-11. Gemini is excluded; see lib/brand-visibility/probe.ts.
+const PROBES = [
+  { id: 'perplexity', label: 'Perplexity', cost: 0.0053 },
+  { id: 'claude', label: 'Claude', cost: 0.0682 },
+  { id: 'grok', label: 'Grok', cost: 0.2754 },
+]
 const inp = 'w-full h-9 border border-gray-200 rounded-md px-3 text-sm text-gray-800 outline-none focus:ring-1 focus:ring-gray-400 bg-white placeholder-gray-300'
 const btnDark = 'text-sm px-4 h-9 rounded-md bg-zinc-900 text-white font-medium disabled:opacity-40'
 const btnLight = 'text-sm px-3 h-9 rounded-md border border-gray-300 bg-white text-gray-700 font-medium disabled:opacity-40'
@@ -75,7 +99,7 @@ export default function BrandVisibilityPage() {
   }
 
   function newCampaign() {
-    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: ['chat_gpt', 'google'], country: 'United States', niche: '', prompts: [] })
+    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: ['chat_gpt', 'google'], probes: [], country: 'United States', niche: '', prompts: [] })
     setView('edit')
     setError(null)
   }
@@ -84,7 +108,7 @@ export default function BrandVisibilityPage() {
     const payload = {
       master_client_id: c.master_client_id, name: c.name.trim(), brand: c.brand.trim(), brand_domain: c.brand_domain?.trim() || null,
       competitors: c.competitors.filter(x => x.name.trim() || x.domain.trim()),
-      models: c.models, country: c.country, niche: c.niche?.trim() || null, prompts: c.prompts, updated_at: new Date().toISOString(),
+      models: c.models, probes: c.probes || [], country: c.country, niche: c.niche?.trim() || null, prompts: c.prompts, updated_at: new Date().toISOString(),
     }
     if (c.id) await supabase.from('brand_radar_campaigns').update(payload).eq('id', c.id)
     else await supabase.from('brand_radar_campaigns').insert(payload)
@@ -180,7 +204,7 @@ function CampaignList({ campaigns, running, onRun, onView, onEdit, onDelete }: {
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ fontSize: 14, fontWeight: 600, color: '#18181b' }}>{c.name || c.brand}</div>
             <div style={{ fontSize: 12, color: '#71717a', marginTop: 2 }}>
-              {c.brand}{c.brand_domain ? ` · ${c.brand_domain}` : ''} · vs {(c.competitors || []).length} competitor{(c.competitors || []).length === 1 ? '' : 's'} · {(c.models || []).map(m => MODELS.find(x => x.id === m)?.label || m).join(', ')}
+              {c.brand}{c.brand_domain ? ` · ${c.brand_domain}` : ''} · vs {(c.competitors || []).length} competitor{(c.competitors || []).length === 1 ? '' : 's'} · {[...(c.models || []).map(m => MODELS.find(x => x.id === m)?.label || m), ...(c.probes || []).map(p => `${PROBES.find(x => x.id === p)?.label || p} (probe)`)].join(', ') || 'no platforms'}
             </div>
           </div>
           <button className={btnLight} onClick={() => onView(c)}>View last</button>
@@ -225,7 +249,9 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
     setSourcing(false)
   }
 
-  const canSave = c.name.trim() && c.brand.trim() && c.models.length > 0
+  const probePrompts = Math.min(c.prompts.length, 25)
+  const probeEstimate = (c.probes || []).reduce((s, id) => s + (PROBES.find(p => p.id === id)?.cost ?? 0) * probePrompts, 0)
+  const canSave = c.name.trim() && c.brand.trim() && (c.models.length > 0 || (c.probes || []).length > 0)
 
   return (
     <div style={{ ...card, padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -257,17 +283,45 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
         <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>Up to 5 competitors are used per run (cost cap).</div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-        <div>
-          <label style={label}>AI models to track</label>
-          <div style={{ display: 'flex', gap: 14, alignItems: 'center', height: 36 }}>
-            {MODELS.map(m => (
-              <label key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
-                <input type="checkbox" checked={c.models.includes(m.id)} onChange={e => set({ models: e.target.checked ? [...c.models, m.id] : c.models.filter(x => x !== m.id) })} />{m.label}
-              </label>
-            ))}
+      <div>
+        <label style={label}>AI platforms to track</label>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 12px' }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>Observed mentions</div>
+            <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 8 }}>Real prompts people asked. Includes AI search volume.</div>
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+              {MODELS.map(m => (
+                <label key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={c.models.includes(m.id)} onChange={e => set({ models: e.target.checked ? [...c.models, m.id] : c.models.filter(x => x !== m.id) })} />{m.label}
+                </label>
+              ))}
+            </div>
+          </div>
+          <div style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 12px' }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>Direct probes</div>
+            <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 8 }}>We send each prompt ourselves. No search volume.</div>
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+              {PROBES.map(p => (
+                <label key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={(c.probes || []).includes(p.id)} onChange={e => set({ probes: e.target.checked ? [...(c.probes || []), p.id] : (c.probes || []).filter(x => x !== p.id) })} />
+                  {p.label}<span style={{ fontSize: 10, color: '#94a3b8' }}>${p.cost.toFixed(4)}/prompt</span>
+                </label>
+              ))}
+            </div>
           </div>
         </div>
+        {probeEstimate > 0 && (
+          <div style={{ fontSize: 11, color: probeEstimate >= 1 ? '#92400e' : '#94a3b8', background: probeEstimate >= 1 ? '#fffbeb' : 'transparent', border: probeEstimate >= 1 ? '1px solid #fde68a' : 'none', borderRadius: 6, padding: probeEstimate >= 1 ? '6px 10px' : '4px 0', marginTop: 8 }}>
+            Probes add about ${probeEstimate.toFixed(2)} per run ({probePrompts} prompt{probePrompts === 1 ? '' : 's'} × {(c.probes || []).length} platform{(c.probes || []).length === 1 ? '' : 's'}), billed to OpenRouter, separate from DataForSEO credits.
+            {c.prompts.length > 25 && ` Only the first 25 of ${c.prompts.length} prompts are probed per run.`}
+          </div>
+        )}
+        <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 6 }}>
+          The two groups are reported separately. Observed share of voice and probe appearance rate are different measurements and are never combined.
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
         <div><label style={label}>Country</label><input className={inp} value={c.country} onChange={e => set({ country: e.target.value })} /></div>
       </div>
 
@@ -292,6 +346,77 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
         <button className={btnLight} onClick={onCancel}>Cancel</button>
         <button className={btnDark} disabled={!canSave} onClick={() => onSave(c)}>Save campaign</button>
       </div>
+    </div>
+  )
+}
+
+// Probe results live in their own block, visually separated, because an
+// appearance rate from prompts we sent is not comparable with observed share of
+// voice. Merging them would put an unsourceable number in a client report.
+function ProbeSection({ probe }: { probe: ProbeBlock }) {
+  if (probe.error) {
+    return (
+      <div style={{ ...card, padding: 16, borderColor: '#fecaca', background: '#fef2f2' }}>
+        <div style={{ fontWeight: 600, fontSize: 13, color: '#b91c1c', marginBottom: 4 }}>Direct probes failed</div>
+        <div style={{ fontSize: 12, color: '#7f1d1d' }}>{probe.error}</div>
+      </div>
+    )
+  }
+  const maxRate = Math.max(...probe.appearance.map(a => a.rate), 1)
+  const maxDom = Math.max(...probe.cited_domains.map(d => d.responses), 1)
+  return (
+    <div style={{ ...card, padding: 16, borderLeft: '3px solid #6d28d9' }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+        <span style={{ fontWeight: 600, fontSize: 13 }}>Direct probes</span>
+        <span style={{ fontSize: 11, color: '#94a3b8' }}>{probe.platforms.join(', ')} · {probe.prompts_used} prompt{probe.prompts_used === 1 ? '' : 's'} · {probe.responses_count} responses · ${probe.cost.toFixed(4)}</span>
+      </div>
+      <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 12 }}>
+        We sent these prompts ourselves. This shows what each model answers, not how often anyone asks. Not comparable with Share of Voice above, and not to be combined with it.
+      </div>
+
+      {probe.capped && <div style={{ fontSize: 11, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 10px', borderRadius: 6, marginBottom: 10 }}>Only the first 25 prompts were probed (per-run cost cap).</div>}
+      {probe.failures > 0 && <div style={{ fontSize: 11, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 10px', borderRadius: 6, marginBottom: 10 }}>{probe.failures} probe request{probe.failures === 1 ? '' : 's'} failed and {probe.failures === 1 ? 'is' : 'are'} excluded from these figures.</div>}
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'start' }}>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Appearance rate <span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 11 }}>— share of probed answers naming each brand</span></div>
+          {probe.appearance.map((a, i) => (
+            <div key={a.brand} style={{ marginBottom: 9 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
+                <span style={{ fontWeight: a.isClient ? 600 : 400 }}>{a.brand}{a.isClient ? ' (you)' : ''}</span>
+                <span style={{ fontWeight: 600 }}>{a.rate}% <span style={{ fontWeight: 400, color: '#94a3b8' }}>({a.appearances}/{probe.responses_count})</span></span>
+              </div>
+              <div style={{ background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(a.rate / maxRate) * 100}%`, background: a.isClient ? '#6d28d9' : BAR_COLORS[(i + 1) % BAR_COLORS.length], height: 8, borderRadius: 99 }} /></div>
+            </div>
+          ))}
+        </div>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Sources these models cited</div>
+          {probe.cited_domains.length === 0 ? <div style={{ fontSize: 12, color: '#94a3b8' }}>No citations returned.</div> : probe.cited_domains.slice(0, 10).map(d => (
+            <div key={d.domain} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <span style={{ width: 150, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: d.isClient ? '#15803d' : '#334155', fontWeight: d.isClient ? 600 : 400 }}>{d.domain}</span>
+              <div style={{ flex: 1, background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(d.responses / maxDom) * 100}%`, background: d.isClient ? '#0d9488' : '#94a3b8', height: 8, borderRadius: 99 }} /></div>
+              <span style={{ fontSize: 11, color: '#64748b', width: 26, textAlign: 'right' }}>{d.responses}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {probe.responses.length > 0 && (
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, marginTop: 14 }}>
+          <thead><tr style={{ textAlign: 'left', color: '#71717a', fontSize: 10, borderBottom: '1px solid #e2e8f0' }}><th style={{ padding: '6px' }}>Prompt we sent</th><th style={{ padding: '6px', width: 90 }}>Platform</th><th style={{ padding: '6px', width: 70 }}>You?</th><th style={{ padding: '6px' }}>Brands named</th></tr></thead>
+          <tbody>
+            {probe.responses.map((r, i) => (
+              <tr key={i} style={{ borderBottom: '1px solid #f1f5f9', verticalAlign: 'top' }}>
+                <td style={{ padding: '7px 6px' }}>{r.question}{r.citations.length > 0 && <div style={{ marginTop: 3, display: 'flex', flexWrap: 'wrap', gap: 4 }}>{r.citations.map((s, j) => s.url ? <a key={j} href={s.url} target="_blank" rel="noopener noreferrer" title={s.title || s.url} style={{ fontSize: 9, color: '#64748b', background: '#f1f5f9', borderRadius: 99, padding: '1px 6px', textDecoration: 'none' }}>{s.domain}</a> : null)}</div>}</td>
+                <td style={{ padding: '7px 6px', color: '#64748b' }}>{r.platform}</td>
+                <td style={{ padding: '7px 6px' }}>{r.client_mentioned ? <span style={{ color: '#15803d', fontWeight: 600 }}>✓ Yes</span> : <span style={{ color: '#dc2626', fontWeight: 600 }}>✗ No</span>}</td>
+                <td style={{ padding: '7px 6px', color: '#64748b' }}>{r.brands.join(', ') || '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   )
 }
@@ -386,9 +511,12 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
         )}
       </div>
 
+      {report.probe && <ProbeSection probe={report.probe} />}
+
       {/* AI responses */}
       <div style={{ ...card, padding: 16 }}>
-        <div style={{ fontWeight: 600, marginBottom: 10, fontSize: 13 }}>AI Responses <span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 11 }}>— is your client named, and who else is</span></div>
+        <div style={{ fontWeight: 600, marginBottom: 4, fontSize: 13 }}>AI Responses <span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 11 }}>— is your client named, and who else is</span></div>
+        <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>Observed data: prompts real people asked, from DataForSEO LLM Mentions.</div>
         {report.ai_responses.length === 0 ? <div style={{ fontSize: 12, color: '#94a3b8' }}>No responses found. Try adding the client/competitor domains, or top up and re-run.</div> : (
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
             <thead><tr style={{ textAlign: 'left', color: '#71717a', fontSize: 10, borderBottom: '1px solid #e2e8f0' }}><th style={{ padding: '6px' }}>Question</th><th style={{ padding: '6px', width: 90 }}>Model</th><th style={{ padding: '6px', width: 80 }}>You?</th><th style={{ padding: '6px' }}>Brands named</th></tr></thead>
