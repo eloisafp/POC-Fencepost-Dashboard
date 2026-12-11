@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
+import type { PromptPlan, DerivedPrompt } from '../../lib/brand-visibility/derive'
 
 type MasterClient = { id: number; client_name: string; website_url: string | null; niche: string | null }
 type Competitor = { name: string; domain: string }
@@ -271,6 +272,9 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
 }) {
   const [c, setC] = useState<Campaign>(initial)
   const [sourcing, setSourcing] = useState(false)
+  const [deriving, setDeriving] = useState(false)
+  const [deriveError, setDeriveError] = useState<string | null>(null)
+  const [plan, setPlan] = useState<PromptPlan | null>(null)
   const set = (patch: Partial<Campaign>) => setC(prev => ({ ...prev, ...patch }))
 
   function pickClient(id: number) {
@@ -283,6 +287,24 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
       brand_domain: c.brand_domain || (cl.website_url ? cl.website_url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : ''),
       niche: c.niche || cl.niche || '',
     })
+  }
+
+  // Replaces the prompt list rather than merging: these are built to cover the
+  // client's services and places as a set, and mixing them with national
+  // keywords from auto-source reintroduces the problem they exist to solve.
+  async function derivePrompts() {
+    if (!c.master_client_id) return
+    setDeriving(true); setDeriveError(null)
+    try {
+      const r = await postJson('/api/brand-visibility/derive-prompts', { master_client_id: c.master_client_id })
+      setPlan(r.plan)
+      set({ prompts: r.plan.prompts.map((p: DerivedPrompt) => p.text) })
+      if (!r.sources.intake_read) setDeriveError(`Intake form not read: ${r.sources.intake_error}. Prompts come from the website alone.`)
+      else if (!r.sources.website_read) setDeriveError(`Website not read: ${r.sources.website_error}. Prompts come from the intake form alone, which may be out of date.`)
+    } catch (e: any) {
+      setDeriveError(e?.message || 'Could not derive prompts')
+    }
+    setDeriving(false)
   }
 
   async function autoSource() {
@@ -395,6 +417,42 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
           <input className={inp} value={c.niche ?? ''} onChange={e => set({ niche: e.target.value })} placeholder="e.g. residential plumbing" />
           <button className={btnLight} disabled={!c.niche?.trim() || sourcing} onClick={autoSource} style={{ whiteSpace: 'nowrap' }}>{sourcing ? 'Sourcing…' : '✨ Auto-source prompts'}</button>
         </div>
+        <div style={{ fontSize: 11, color: '#92400e', marginTop: 4, lineHeight: 1.5 }}>
+          Auto-source returns national search keywords. For a local business those measure the wrong market. Prefer the button below.
+        </div>
+      </div>
+
+      <div style={{ border: '1px solid #ddd6fe', background: '#faf5ff', borderRadius: 8, padding: 12 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <button className={btnDark} disabled={!c.master_client_id || deriving} onClick={derivePrompts} style={{ whiteSpace: 'nowrap' }}>
+            {deriving ? 'Reading…' : '📄 Derive prompts from intake + website'}
+          </button>
+          <span style={{ fontSize: 11, color: '#6d28d9' }}>
+            {c.master_client_id ? 'Reads the intake form, then the site. The site wins on services.' : 'Link a client above to enable this.'}
+          </span>
+        </div>
+        {deriveError && <div style={{ fontSize: 11, color: '#b91c1c', marginTop: 8 }}>{deriveError}</div>}
+        {plan && (
+          <div style={{ marginTop: 10, fontSize: 11, color: '#475569', lineHeight: 1.6 }}>
+            <div><strong>Services:</strong> {plan.services.map(s => s.name).join(', ') || 'none found'}</div>
+            <div><strong>Places served:</strong> {plan.locations.map(l => l.name).join(', ') || 'none found'}</div>
+            {plan.only_on_site.length > 0 && (
+              <div style={{ color: '#92400e', marginTop: 4 }}>
+                <strong>On the site but not in the intake form:</strong> {plan.only_on_site.join(', ')}. The intake form needs updating.
+              </div>
+            )}
+            {plan.only_in_intake.length > 0 && (
+              <div style={{ color: '#92400e', marginTop: 4 }}>
+                <strong>In the intake form but not confirmed on the site ({plan.only_in_intake.length}):</strong> {plan.only_in_intake.join(', ')}. No prompts were written for these. Check whether they are still sold.
+              </div>
+            )}
+            {plan.notes.length > 0 && (
+              <ul style={{ margin: '6px 0 0', paddingLeft: 16, color: '#64748b' }}>
+                {plan.notes.map((n, i) => <li key={i} style={{ marginBottom: 2 }}>{n}</li>)}
+              </ul>
+            )}
+          </div>
+        )}
       </div>
 
       <div>
