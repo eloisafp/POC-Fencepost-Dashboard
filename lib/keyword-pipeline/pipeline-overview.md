@@ -399,7 +399,7 @@ Do not deliver to client if `passed: false`.
 - Date fields in JSON: ISO 8601 (`2025-07-01T09:00:00Z`)
 
 ### Claude API calls
-- Always use `claude-sonnet-4-6`
+- Always use `anthropic/claude-sonnet-5.5`
 - Always pass the relevant system prompt from `prompts/`
 - Log token usage per call to `data/clients/[slug]/token-log.json`
 

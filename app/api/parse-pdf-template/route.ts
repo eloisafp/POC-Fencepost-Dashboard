@@ -60,7 +60,7 @@ Return ONLY valid JSON in this exact format (no markdown, no explanation):
         'X-Title': 'Fencepost Dashboard',
       },
       body: JSON.stringify({
-        model: 'anthropic/claude-sonnet-4-5',
+        model: 'anthropic/claude-sonnet-5.5',
         messages: [
           {
             role: 'user',
@@ -80,7 +80,7 @@ Return ONLY valid JSON in this exact format (no markdown, no explanation):
             ],
           },
         ],
-        max_tokens: 2048,
+        max_tokens: 4096,
       }),
     })
 

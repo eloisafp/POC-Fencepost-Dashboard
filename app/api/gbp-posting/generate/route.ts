@@ -16,7 +16,9 @@ async function callClaudeText(systemPrompt: string, userText: string): Promise<s
       'X-Title': 'Fencepost Dashboard',
     },
     body: JSON.stringify({
-      model: 'anthropic/claude-sonnet-4-5',
+      // Stays on 4.6 deliberately: 5.5 always reasons, which costs ~2.8x per
+      // post here for output of the same quality. Measured 2026-12-08.
+      model: 'anthropic/claude-sonnet-4.6',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userText },

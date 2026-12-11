@@ -42,7 +42,7 @@ export async function callClaude(systemPrompt: string, userText: string, maxToke
       'X-Title': 'Fencepost Dashboard',
     },
     body: JSON.stringify({
-      model: 'anthropic/claude-sonnet-4-5',
+      model: 'anthropic/claude-sonnet-5.5',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userText },

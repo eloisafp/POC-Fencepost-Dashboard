@@ -257,7 +257,7 @@ export async function POST(req: NextRequest) {
     if (client.intake_form_link) {
       try {
         const text = (await fetchGoogleDocText(client.intake_form_link)).slice(0, 6000)
-        const parsed = await callClaude('Extract services and primary city. Return ONLY JSON: {"services":["..."],"primary_location":"City, ST"}.', text, 512)
+        const parsed = await callClaude('Extract services and primary city. Return ONLY JSON: {"services":["..."],"primary_location":"City, ST"}.', text, 3000)
         if (Array.isArray(parsed?.services)) services = parsed.services.map((s: any) => String(s)).slice(0, 20)
         primaryLocation = String(parsed?.primary_location || '')
       } catch { /* optional */ }

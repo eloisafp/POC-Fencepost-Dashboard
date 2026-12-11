@@ -203,7 +203,7 @@ Exactly 6 Q&As. Use **bold question** format, then a paragraph answer ~70 words 
       'X-Title': 'Fencepost Dashboard',
     },
     body: JSON.stringify({
-      model: 'anthropic/claude-sonnet-4.6',
+      model: 'anthropic/claude-sonnet-5.5',
       messages: [
         {
           role: 'system',

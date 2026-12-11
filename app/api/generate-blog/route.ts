@@ -116,7 +116,7 @@ Return ONLY raw HTML starting with the first meta tag <p> line.${contextBlock}`
       'X-Title': 'Fencepost Dashboard',
     },
     body: JSON.stringify({
-      model: 'anthropic/claude-sonnet-4-6',
+      model: 'anthropic/claude-sonnet-5.5',
       stream: false,
       messages: [
         {
