@@ -1,0 +1,410 @@
+'use client'
+
+import { useState, useEffect, useRef } from 'react'
+import { supabase } from '../lib/supabase'
+
+type MasterClient = { id: number; client_name: string; website_url: string | null; niche: string | null }
+type Competitor = { name: string; domain: string }
+type Campaign = {
+  id: number
+  master_client_id: number | null
+  name: string
+  brand: string
+  brand_domain: string | null
+  competitors: Competitor[]
+  models: string[]
+  country: string
+  niche: string | null
+  prompts: string[]
+}
+type Sov = { brand: string; isClient: boolean; mentions: number; share: number }
+type Source = { domain: string | null; url: string | null; title: string | null }
+type AiResponse = { question: string; model: string | null; ai_search_volume: number | null; client_mentioned: boolean; brands: string[]; sources: Source[] }
+type Report = {
+  run_id?: number; created_at?: string; client_sov: number; cost: number; balance?: number
+  brands: { name: string; domain: string | null; isClient: boolean }[]
+  sov: Sov[]
+  mentions_breakdown: { onlyClient: number; both: number; onlyComp: number }
+  total_mentions: number
+  cited_domains: { domain: string; responses: number; isClient: boolean }[]
+  cited_pages: { url: string; responses: number; isClient: boolean }[]
+  ai_responses: AiResponse[]
+  capped?: boolean
+}
+type RunSnapshot = { id: number; client_sov: number | null; total_mentions: number | null; created_at: string }
+
+const MODELS = [{ id: 'chat_gpt', label: 'ChatGPT' }, { id: 'google', label: 'Google AI' }]
+const inp = 'w-full h-9 border border-gray-200 rounded-md px-3 text-sm text-gray-800 outline-none focus:ring-1 focus:ring-gray-400 bg-white placeholder-gray-300'
+const btnDark = 'text-sm px-4 h-9 rounded-md bg-zinc-900 text-white font-medium disabled:opacity-40'
+const btnLight = 'text-sm px-3 h-9 rounded-md border border-gray-300 bg-white text-gray-700 font-medium disabled:opacity-40'
+const card = { background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12 } as const
+const label = { fontSize: 11, color: '#71717a', display: 'block', marginBottom: 4 } as const
+const eyebrow = { fontSize: 10, color: '#71717a', textTransform: 'uppercase', letterSpacing: '.06em' } as const
+
+async function postJson(url: string, body: any) {
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  const json = await res.json()
+  if (!res.ok) { const e: any = new Error(json.error || `Request failed (${res.status})`); e.data = json; throw e }
+  return json
+}
+const shortUrl = (u: string) => u.replace(/^https?:\/\//, '').replace(/^www\./, '').slice(0, 60)
+
+const BAR_COLORS = ['#6d28d9', '#0369a1', '#ea580c', '#0d9488', '#b45309', '#64748b']
+
+export default function BrandVisibilityPage() {
+  const [clients, setClients] = useState<MasterClient[]>([])
+  const [campaigns, setCampaigns] = useState<Campaign[]>([])
+  const [view, setView] = useState<'list' | 'edit' | 'report'>('list')
+  const [editing, setEditing] = useState<Campaign | null>(null)
+  const [report, setReport] = useState<Report | null>(null)
+  const [reportCampaign, setReportCampaign] = useState<Campaign | null>(null)
+  const [trend, setTrend] = useState<RunSnapshot[]>([])
+  const [running, setRunning] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [popup, setPopup] = useState<{ title: string; body: string } | null>(null)
+
+  useEffect(() => {
+    supabase.from('master_clients').select('id, client_name, website_url, niche').order('client_name')
+      .then(({ data }) => { if (data) setClients(data as MasterClient[]) })
+    loadCampaigns()
+  }, [])
+
+  async function loadCampaigns() {
+    const { data } = await supabase.from('brand_radar_campaigns').select('*').order('created_at', { ascending: false })
+    setCampaigns((data || []) as Campaign[])
+  }
+
+  function newCampaign() {
+    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: ['chat_gpt', 'google'], country: 'United States', niche: '', prompts: [] })
+    setView('edit')
+    setError(null)
+  }
+
+  async function saveCampaign(c: Campaign) {
+    const payload = {
+      master_client_id: c.master_client_id, name: c.name.trim(), brand: c.brand.trim(), brand_domain: c.brand_domain?.trim() || null,
+      competitors: c.competitors.filter(x => x.name.trim() || x.domain.trim()),
+      models: c.models, country: c.country, niche: c.niche?.trim() || null, prompts: c.prompts, updated_at: new Date().toISOString(),
+    }
+    if (c.id) await supabase.from('brand_radar_campaigns').update(payload).eq('id', c.id)
+    else await supabase.from('brand_radar_campaigns').insert(payload)
+    await loadCampaigns()
+    setView('list')
+  }
+
+  async function deleteCampaign(id: number) {
+    if (!window.confirm('Delete this campaign and its saved reports? This cannot be undone.')) return
+    await supabase.from('brand_radar_campaigns').delete().eq('id', id)
+    await loadCampaigns()
+  }
+
+  async function loadTrend(campaignId: number) {
+    const { data } = await supabase.from('brand_radar_runs').select('id, client_sov, total_mentions, created_at').eq('campaign_id', campaignId).order('created_at')
+    setTrend((data || []) as RunSnapshot[])
+  }
+
+  async function openLatestReport(c: Campaign) {
+    setReportCampaign(c); setError(null)
+    const { data } = await supabase.from('brand_radar_runs').select('*').eq('campaign_id', c.id).order('created_at', { ascending: false }).limit(1)
+    if (data && data[0]) {
+      const r = data[0]
+      setReport({ run_id: r.id, created_at: r.created_at, client_sov: r.client_sov ?? 0, cost: r.cost ?? 0, ...(r.results || {}) })
+      await loadTrend(c.id)
+      setView('report')
+    } else {
+      setPopup({ title: 'No report yet', body: 'This campaign has not been run. Click "Run report" to generate the first one (uses DataForSEO credits).' })
+    }
+  }
+
+  async function runReport(c: Campaign) {
+    setReportCampaign(c); setRunning(true); setError(null)
+    try {
+      const r: Report = await postJson('/api/brand-visibility/run', { campaign_id: c.id })
+      setReport(r)
+      await loadTrend(c.id)
+      setView('report')
+    } catch (e: any) {
+      if (e.data?.low_balance) setPopup({ title: '⚠ DataForSEO balance too low', body: e.message + ' Top up at app.dataforseo.com, then run again.' })
+      else setError(e.message)
+    }
+    setRunning(false)
+  }
+
+  return (
+    <div style={{ padding: '32px 24px', maxWidth: 1120, margin: '0 auto' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+        <h1 style={{ fontSize: 18, fontWeight: 600, color: '#18181b' }}>Brand Visibility Monitoring</h1>
+        {view === 'list' && <button className={btnDark} onClick={newCampaign}>+ New campaign</button>}
+        {view !== 'list' && <button className={btnLight} onClick={() => { setView('list'); setReport(null) }}>← Back to campaigns</button>}
+      </div>
+      <p style={{ fontSize: 12, color: '#71717a', marginBottom: 24 }}>
+        Track how a client and competitors show up in AI answers (ChatGPT, Google AI) — share of voice, cited pages, and the questions where you&apos;re named. Save a campaign per client and re-run anytime.
+      </p>
+
+      {error && <div style={{ fontSize: 13, color: '#dc2626', background: '#fef2f2', padding: '10px 14px', borderRadius: 8, marginBottom: 16 }}>{error}</div>}
+
+      {view === 'list' && (
+        <CampaignList campaigns={campaigns} running={running} onRun={runReport} onView={openLatestReport} onEdit={c => { setEditing(c); setView('edit') }} onDelete={deleteCampaign} />
+      )}
+
+      {view === 'edit' && editing && (
+        <CampaignEditor clients={clients} initial={editing} onCancel={() => setView('list')} onSave={saveCampaign} />
+      )}
+
+      {view === 'report' && report && reportCampaign && (
+        <ReportView report={report} campaign={reportCampaign} trend={trend} running={running} onRerun={() => runReport(reportCampaign)} />
+      )}
+
+      {popup && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(24,24,27,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
+          <div style={{ background: '#fff', borderRadius: 12, padding: '22px 24px', width: 440, maxWidth: 'calc(100vw - 48px)', boxShadow: '0 20px 50px rgba(0,0,0,0.2)' }}>
+            <div style={{ fontSize: 15, fontWeight: 600, color: '#b45309', marginBottom: 10 }}>{popup.title}</div>
+            <div style={{ fontSize: 13, color: '#52525b', lineHeight: 1.6, marginBottom: 18 }}>{popup.body}</div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}><button onClick={() => setPopup(null)} className={btnDark}>Got it</button></div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function CampaignList({ campaigns, running, onRun, onView, onEdit, onDelete }: {
+  campaigns: Campaign[]; running: boolean
+  onRun: (c: Campaign) => void; onView: (c: Campaign) => void; onEdit: (c: Campaign) => void; onDelete: (id: number) => void
+}) {
+  if (campaigns.length === 0) return <div style={{ ...card, padding: 28, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>No campaigns yet. Click &quot;+ New campaign&quot; to set up your first client.</div>
+  return (
+    <div style={{ display: 'grid', gap: 12 }}>
+      {campaigns.map(c => (
+        <div key={c.id} style={{ ...card, padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, color: '#18181b' }}>{c.name || c.brand}</div>
+            <div style={{ fontSize: 12, color: '#71717a', marginTop: 2 }}>
+              {c.brand}{c.brand_domain ? ` · ${c.brand_domain}` : ''} · vs {(c.competitors || []).length} competitor{(c.competitors || []).length === 1 ? '' : 's'} · {(c.models || []).map(m => MODELS.find(x => x.id === m)?.label || m).join(', ')}
+            </div>
+          </div>
+          <button className={btnLight} onClick={() => onView(c)}>View last</button>
+          <button className={btnDark} disabled={running} onClick={() => onRun(c)}>{running ? 'Running…' : '▶ Run report'}</button>
+          <button className={btnLight} onClick={() => onEdit(c)}>Edit</button>
+          <button onClick={() => onDelete(c.id)} title="Delete" style={{ width: 34, height: 36, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, cursor: 'pointer', color: '#dc2626' }}>
+            <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function CampaignEditor({ clients, initial, onCancel, onSave }: {
+  clients: MasterClient[]; initial: Campaign; onCancel: () => void; onSave: (c: Campaign) => void
+}) {
+  const [c, setC] = useState<Campaign>(initial)
+  const [sourcing, setSourcing] = useState(false)
+  const set = (patch: Partial<Campaign>) => setC(prev => ({ ...prev, ...patch }))
+
+  function pickClient(id: number) {
+    const cl = clients.find(x => x.id === id)
+    if (!cl) { set({ master_client_id: null }); return }
+    set({
+      master_client_id: cl.id,
+      name: c.name || `${cl.client_name} — AEO`,
+      brand: c.brand || cl.client_name,
+      brand_domain: c.brand_domain || (cl.website_url ? cl.website_url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : ''),
+      niche: c.niche || cl.niche || '',
+    })
+  }
+
+  async function autoSource() {
+    if (!c.niche?.trim()) return
+    setSourcing(true)
+    try {
+      const r = await postJson('/api/brand-visibility/suggest-prompts', { niche: c.niche.trim() })
+      const merged = [...new Set([...(c.prompts || []), ...r.prompts])]
+      set({ prompts: merged })
+    } catch { /* ignore, user can type prompts */ }
+    setSourcing(false)
+  }
+
+  const canSave = c.name.trim() && c.brand.trim() && c.models.length > 0
+
+  return (
+    <div style={{ ...card, padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+        <div>
+          <label style={label}>Client (optional — prefills fields)</label>
+          <select className={inp} value={c.master_client_id ?? ''} onChange={e => pickClient(Number(e.target.value))}>
+            <option value="">— none —</option>
+            {clients.map(cl => <option key={cl.id} value={cl.id}>{cl.client_name}</option>)}
+          </select>
+        </div>
+        <div><label style={label}>Campaign name</label><input className={inp} value={c.name} onChange={e => set({ name: e.target.value })} placeholder="e.g. AquaFix — AEO" /></div>
+        <div><label style={label}>Client brand name</label><input className={inp} value={c.brand} onChange={e => set({ brand: e.target.value })} placeholder="AquaFix Plumbing" /></div>
+        <div><label style={label}>Client domain</label><input className={inp} value={c.brand_domain ?? ''} onChange={e => set({ brand_domain: e.target.value })} placeholder="aquafixplumbing.com" /></div>
+      </div>
+
+      <div>
+        <label style={label}>Competitors</label>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {c.competitors.map((cp, i) => (
+            <div key={i} style={{ display: 'flex', gap: 8 }}>
+              <input className={inp} value={cp.name} onChange={e => set({ competitors: c.competitors.map((x, j) => j === i ? { ...x, name: e.target.value } : x) })} placeholder="Competitor name" />
+              <input className={inp} value={cp.domain} onChange={e => set({ competitors: c.competitors.map((x, j) => j === i ? { ...x, domain: e.target.value } : x) })} placeholder="competitor.com" />
+              <button onClick={() => set({ competitors: c.competitors.filter((_, j) => j !== i) })} style={{ width: 34, flexShrink: 0, background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, color: '#dc2626', cursor: 'pointer' }}>×</button>
+            </div>
+          ))}
+        </div>
+        <button className={btnLight} style={{ marginTop: 8, height: 32 }} onClick={() => set({ competitors: [...c.competitors, { name: '', domain: '' }] })}>+ Add competitor</button>
+        <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>Up to 5 competitors are used per run (cost cap).</div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+        <div>
+          <label style={label}>AI models to track</label>
+          <div style={{ display: 'flex', gap: 14, alignItems: 'center', height: 36 }}>
+            {MODELS.map(m => (
+              <label key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
+                <input type="checkbox" checked={c.models.includes(m.id)} onChange={e => set({ models: e.target.checked ? [...c.models, m.id] : c.models.filter(x => x !== m.id) })} />{m.label}
+              </label>
+            ))}
+          </div>
+        </div>
+        <div><label style={label}>Country</label><input className={inp} value={c.country} onChange={e => set({ country: e.target.value })} /></div>
+      </div>
+
+      <div>
+        <label style={label}>Niche (for auto-sourcing prompts)</label>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <input className={inp} value={c.niche ?? ''} onChange={e => set({ niche: e.target.value })} placeholder="e.g. residential plumbing" />
+          <button className={btnLight} disabled={!c.niche?.trim() || sourcing} onClick={autoSource} style={{ whiteSpace: 'nowrap' }}>{sourcing ? 'Sourcing…' : '✨ Auto-source prompts'}</button>
+        </div>
+      </div>
+
+      <div>
+        <label style={label}>Prompts / questions to monitor ({c.prompts.length}) — one per line, typed or auto-sourced</label>
+        <textarea
+          value={c.prompts.join('\n')} onChange={e => set({ prompts: e.target.value.split('\n').map(s => s.trim()).filter(Boolean) })}
+          rows={6} style={{ width: '100%', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#334155', outline: 'none', resize: 'vertical', lineHeight: 1.6 }}
+          placeholder={'best plumber in austin\nhow much does drain cleaning cost'}
+        />
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+        <button className={btnLight} onClick={onCancel}>Cancel</button>
+        <button className={btnDark} disabled={!canSave} onClick={() => onSave(c)}>Save campaign</button>
+      </div>
+    </div>
+  )
+}
+
+function SovTrend({ trend }: { trend: RunSnapshot[] }) {
+  const pts = trend.filter(t => t.client_sov != null).map(t => t.client_sov as number)
+  if (pts.length < 2) return null
+  const w = 260, h = 48, pad = 4
+  const max = Math.max(...pts, 1), min = Math.min(...pts, 0)
+  const range = max - min || 1
+  const step = (w - pad * 2) / (pts.length - 1)
+  const coords = pts.map((v, i) => [pad + i * step, h - pad - ((v - min) / range) * (h - pad * 2)] as [number, number])
+  const d = coords.map((c, i) => `${i ? 'L' : 'M'}${c[0].toFixed(1)} ${c[1].toFixed(1)}`).join(' ')
+  const last = coords[coords.length - 1]
+  return (
+    <div style={{ ...card, padding: 16 }}>
+      <div style={{ fontWeight: 600, marginBottom: 8, fontSize: 13 }}>Your Share of Voice — trend ({pts.length} runs)</div>
+      <svg width={w} height={h} style={{ overflow: 'visible' }}>
+        <path d={d} fill="none" stroke="#0d9488" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+        <circle cx={last[0]} cy={last[1]} r={3} fill="#0d9488" />
+      </svg>
+    </div>
+  )
+}
+
+function ReportView({ report, campaign, trend, running, onRerun }: {
+  report: Report; campaign: Campaign; trend: RunSnapshot[]; running: boolean; onRerun: () => void
+}) {
+  const maxSov = Math.max(...report.sov.map(s => s.share), 1)
+  const maxDom = Math.max(...report.cited_domains.map(d => d.responses), 1)
+  const clientRank = report.sov.findIndex(s => s.isClient) + 1
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <div style={{ fontSize: 14, fontWeight: 600 }}>{campaign.name}</div>
+        {report.created_at && <span style={{ fontSize: 11, color: '#94a3b8' }}>run {new Date(report.created_at).toLocaleString()}</span>}
+        <span style={{ fontSize: 11, color: '#94a3b8' }}>· cost ${(report.cost || 0).toFixed(2)}</span>
+        <button className={btnDark} disabled={running} onClick={onRerun} style={{ marginLeft: 'auto' }}>{running ? 'Running…' : '▶ Re-run'}</button>
+      </div>
+
+      {report.capped && <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '8px 12px', borderRadius: 8 }}>Only the first 5 competitors were included (per-run cost cap).</div>}
+
+      {/* Scorecards */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12 }}>
+        <div style={{ ...card, padding: 14 }}><div style={eyebrow}>Your Share of Voice</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.client_sov}%</div><div style={{ fontSize: 11, color: '#94a3b8' }}>rank #{clientRank} of {report.sov.length}</div></div>
+        <div style={{ ...card, padding: 14 }}><div style={eyebrow}>Total mentions</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.total_mentions}</div><div style={{ fontSize: 11, color: '#94a3b8' }}>across tracked brands</div></div>
+        <div style={{ ...card, padding: 14 }}><div style={eyebrow}>You appear alone</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4, color: '#15803d' }}>{report.mentions_breakdown.onlyClient}</div><div style={{ fontSize: 11, color: '#94a3b8' }}>vs {report.mentions_breakdown.onlyComp} competitor-only</div></div>
+        <div style={{ ...card, padding: 14 }}><div style={eyebrow}>AI responses</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.ai_responses.length}</div><div style={{ fontSize: 11, color: '#94a3b8' }}>questions analyzed</div></div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, alignItems: 'start' }}>
+        {/* Share of Voice */}
+        <div style={{ ...card, padding: 16 }}>
+          <div style={{ fontWeight: 600, marginBottom: 12, fontSize: 13 }}>Share of Voice</div>
+          {report.sov.map((s, i) => (
+            <div key={s.brand} style={{ marginBottom: 9 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}><span style={{ fontWeight: s.isClient ? 600 : 400 }}>{s.brand}{s.isClient ? ' (you)' : ''}</span><span style={{ fontWeight: 600 }}>{s.share}%</span></div>
+              <div style={{ background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(s.share / maxSov) * 100}%`, background: s.isClient ? '#0d9488' : BAR_COLORS[(i + 1) % BAR_COLORS.length], height: 8, borderRadius: 99 }} /></div>
+            </div>
+          ))}
+        </div>
+        {/* Cited domains */}
+        <div style={{ ...card, padding: 16 }}>
+          <div style={{ fontWeight: 600, marginBottom: 4, fontSize: 13 }}>Top cited sites <span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 11 }}>— your placement targets</span></div>
+          <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>Where AI pulls answers in this niche. Green = your own site.</div>
+          {report.cited_domains.length === 0 ? <div style={{ fontSize: 12, color: '#94a3b8' }}>No citations found.</div> : report.cited_domains.slice(0, 10).map(d => (
+            <div key={d.domain} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <span style={{ width: 150, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: d.isClient ? '#15803d' : '#334155', fontWeight: d.isClient ? 600 : 400 }}>{d.domain}</span>
+              <div style={{ flex: 1, background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(d.responses / maxDom) * 100}%`, background: d.isClient ? '#0d9488' : '#94a3b8', height: 8, borderRadius: 99 }} /></div>
+              <span style={{ fontSize: 11, color: '#64748b', width: 26, textAlign: 'right' }}>{d.responses}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <SovTrend trend={trend} />
+
+      {/* Cited pages */}
+      <div style={{ ...card, padding: 16 }}>
+        <div style={{ fontWeight: 600, marginBottom: 10, fontSize: 13 }}>Top cited pages</div>
+        {report.cited_pages.length === 0 ? <div style={{ fontSize: 12, color: '#94a3b8' }}>No cited pages found.</div> : (
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+            <tbody>
+              {report.cited_pages.slice(0, 12).map(p => (
+                <tr key={p.url} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                  <td style={{ padding: '7px 6px' }}><a href={p.url} target="_blank" rel="noopener noreferrer" style={{ color: p.isClient ? '#15803d' : '#2563eb', fontWeight: p.isClient ? 600 : 400, textDecoration: 'none' }}>{shortUrl(p.url)}</a>{p.isClient && <span style={{ marginLeft: 6, fontSize: 9, fontWeight: 600, color: '#15803d', background: '#f0fdf4', borderRadius: 99, padding: '1px 6px' }}>your site</span>}</td>
+                  <td style={{ padding: '7px 6px', textAlign: 'right', color: '#64748b', width: 90 }}>{p.responses} response{p.responses === 1 ? '' : 's'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* AI responses */}
+      <div style={{ ...card, padding: 16 }}>
+        <div style={{ fontWeight: 600, marginBottom: 10, fontSize: 13 }}>AI Responses <span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 11 }}>— is your client named, and who else is</span></div>
+        {report.ai_responses.length === 0 ? <div style={{ fontSize: 12, color: '#94a3b8' }}>No responses found. Try adding the client/competitor domains, or top up and re-run.</div> : (
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+            <thead><tr style={{ textAlign: 'left', color: '#71717a', fontSize: 10, borderBottom: '1px solid #e2e8f0' }}><th style={{ padding: '6px' }}>Question</th><th style={{ padding: '6px', width: 90 }}>Model</th><th style={{ padding: '6px', width: 80 }}>You?</th><th style={{ padding: '6px' }}>Brands named</th></tr></thead>
+            <tbody>
+              {report.ai_responses.map((r, i) => (
+                <tr key={i} style={{ borderBottom: '1px solid #f1f5f9', verticalAlign: 'top' }}>
+                  <td style={{ padding: '7px 6px' }}>{r.question}{r.sources.length > 0 && <div style={{ marginTop: 3, display: 'flex', flexWrap: 'wrap', gap: 4 }}>{r.sources.map((s, j) => s.url ? <a key={j} href={s.url} target="_blank" rel="noopener noreferrer" title={s.title || s.url} style={{ fontSize: 9, color: '#64748b', background: '#f1f5f9', borderRadius: 99, padding: '1px 6px', textDecoration: 'none' }}>{s.domain}</a> : null)}</div>}</td>
+                  <td style={{ padding: '7px 6px', color: '#64748b' }}>{r.model}</td>
+                  <td style={{ padding: '7px 6px' }}>{r.client_mentioned ? <span style={{ color: '#15803d', fontWeight: 600 }}>✓ Yes</span> : <span style={{ color: '#dc2626', fontWeight: 600 }}>✗ No</span>}</td>
+                  <td style={{ padding: '7px 6px', color: '#64748b' }}>{r.brands.join(', ') || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  )
+}
