@@ -20,6 +20,27 @@ const estCostPerBrand = 0.10 + PER_BRAND_LIMIT * 0.001
 
 type Brand = { name: string; domain: string | null; isClient: boolean }
 
+/** Pull a bare hostname out of anything URL-shaped. Returns null if it is not one. */
+const asDomain = (s: string | null | undefined): string | null => {
+  const t = (s || '').trim()
+  if (!t) return null
+  const host = t.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#\s]/)[0]
+  return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(host) ? host.toLowerCase() : null
+}
+/**
+ * Competitors are often pasted as a bare URL into the name field with domain
+ * left empty. Untreated that is silently fatal: the URL goes to DataForSEO as a
+ * keyword target (matching nothing) and is then searched for inside answer
+ * text, so the brand scores zero and inflates everyone else's share.
+ */
+const normaliseBrand = (rawName: string, rawDomain: string | null, isClient: boolean): Brand => {
+  const name = (rawName || '').trim()
+  const domain = asDomain(rawDomain) || asDomain(name)
+  const nameIsUrl = !!asDomain(name) && /[./]/.test(name)
+  const label = nameIsUrl && domain ? domain.replace(/\.[a-z.]+$/i, '').replace(/[-_]+/g, ' ').trim() : name
+  return { name: label || domain || name, domain, isClient }
+}
+
 const domMatch = (srcDomain: string | null, brandDomain: string | null) => {
   if (!srcDomain || !brandDomain) return false
   const b = brandDomain.replace(/^https?:\/\//, '').replace(/^www\./, '').toLowerCase()
@@ -54,9 +75,13 @@ export async function POST(req: NextRequest) {
     // Tracked brands: client first, then competitors (capped)
     const competitors: { name: string; domain?: string }[] = Array.isArray(c.competitors) ? c.competitors : []
     const brands: Brand[] = [
-      { name: c.brand, domain: c.brand_domain || null, isClient: true },
-      ...competitors.slice(0, MAX_BRANDS - 1).map(cp => ({ name: cp.name, domain: cp.domain || null, isClient: false })),
+      normaliseBrand(c.brand, c.brand_domain || null, true),
+      ...competitors.slice(0, MAX_BRANDS - 1).map(cp => normaliseBrand(cp.name, cp.domain || null, false)),
     ].filter(b => b.name || b.domain)
+
+    // A brand with neither a usable domain nor a plausible name can never match
+    // and would silently deflate everyone else's share. Surface it instead.
+    const unusable = brands.filter(b => !b.domain && b.name.trim().length < 3).map(b => b.name)
     const capped = competitors.length > MAX_BRANDS - 1
 
     // Observed half is optional: a campaign may run probes only, in which case
@@ -131,6 +156,32 @@ export async function POST(req: NextRequest) {
     })).sort((a, b) => b.mentions - a.mentions)
     const clientSov = sov.find(s => s.isClient)?.share ?? 0
 
+    // Per-platform breakdown of the observed half. 'google' always comes back
+    // as google_ai_overview, so label it for what it is.
+    const obsLabel = (r: MentionItem) => {
+      const p = (r.platform || '').toLowerCase()
+      if (p === 'chat_gpt') return 'ChatGPT'
+      if (p === 'google') return 'Google AI Overview'
+      return r.model_name || r.platform || 'Unknown'
+    }
+    const obsPlatforms = [...new Set(responses.map(obsLabel))].sort()
+    const sovByPlatform = obsPlatforms.map(platform => {
+      const subset = responses.filter(r => obsLabel(r) === platform)
+      const counts: Record<string, number> = {}
+      brands.forEach(b => { counts[b.name] = 0 })
+      for (const r of subset) brands.filter(b => brandPresent(b, r)).forEach(b => { counts[b.name]++ })
+      const tot = Object.values(counts).reduce((a, b) => a + b, 0)
+      return {
+        platform,
+        responses: subset.length,
+        shares: brands.map(b => ({
+          brand: b.name,
+          mentions: counts[b.name],
+          share: tot ? Math.round((counts[b.name] / tot) * 1000) / 10 : 0,
+        })),
+      }
+    })
+
     // Cited domains + pages across all responses
     const domCount = new Map<string, number>()
     const pageCount = new Map<string, number>()
@@ -203,6 +254,23 @@ export async function POST(req: NextRequest) {
           })).sort((a, b) => b.appearances - a.appearances),
           total_appearances: pTotal,
           responses_count: ok.length,
+          by_platform: [...new Set(ok.map(r => r.platform_label))].sort().map(platform => {
+            const subset = ok.filter(r => r.platform_label === platform)
+            return {
+              platform,
+              responses: subset.length,
+              shares: brands.map(b => {
+                const hits = subset.filter(r => brandPresent(b, { answer: r.answer, sources: r.citations })).length
+                return {
+                  brand: b.name,
+                  mentions: hits,
+                  // Appearance rate: share of this platform's answers naming the
+                  // brand. NOT share of voice, and not comparable with it.
+                  share: subset.length ? Math.round((hits / subset.length) * 1000) / 10 : 0,
+                }
+              }),
+            }
+          }),
           cited_domains: [...pDom.entries()]
             .map(([domain, responses]) => ({ domain, responses, isClient: domMatch(domain, client.domain) }))
             .sort((a, b) => b.responses - a.responses).slice(0, 25),
@@ -222,7 +290,9 @@ export async function POST(req: NextRequest) {
       brands: brands.map(b => ({ name: b.name, domain: b.domain, isClient: b.isClient })),
       sov, mentions_breakdown: { onlyClient, both, onlyComp }, total_mentions: totalMentions,
       cited_domains: citedDomains, cited_pages: citedPages, ai_responses: aiResponses,
+      sov_by_platform: sovByPlatform,
       capped, probe,
+      unusable_brands: unusable,
     }
 
     // Save snapshot for the trend line

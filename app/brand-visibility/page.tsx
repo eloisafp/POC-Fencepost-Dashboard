@@ -30,6 +30,7 @@ type Report = {
   cited_domains: { domain: string; responses: number; isClient: boolean }[]
   cited_pages: { url: string; responses: number; isClient: boolean }[]
   ai_responses: AiResponse[]
+  sov_by_platform?: PlatformShares[]
   capped?: boolean
   probe?: ProbeBlock | null
 }
@@ -46,6 +47,12 @@ type ProbeBlock = {
   responses_count: number
   cited_domains: { domain: string; responses: number; isClient: boolean }[]
   responses: { question: string; platform: string; client_mentioned: boolean; brands: string[]; citations: Source[] }[]
+  by_platform?: PlatformShares[]
+}
+type PlatformShares = {
+  platform: string
+  responses: number
+  shares: { brand: string; mentions: number; share: number }[]
 }
 
 // Observed: DataForSEO LLM Mentions. Real prompts people asked, with AI search
@@ -72,6 +79,26 @@ async function postJson(url: string, body: any) {
   return json
 }
 const shortUrl = (u: string) => u.replace(/^https?:\/\//, '').replace(/^www\./, '').slice(0, 60)
+
+/** Bare hostname out of anything URL-shaped, else null. */
+const asDomain = (s: string | null | undefined): string | null => {
+  const t = (s || '').trim()
+  if (!t) return null
+  const host = t.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#\s]/)[0]
+  return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(host) ? host.toLowerCase() : null
+}
+/**
+ * People paste a URL into the name box and leave domain blank. Left alone the
+ * brand can never match anything and silently scores zero, which inflates every
+ * other brand's share. Move it to the right field on save.
+ */
+function tidyCompetitor(cp: Competitor): Competitor {
+  const name = (cp.name || '').trim()
+  const domain = asDomain(cp.domain) || asDomain(name)
+  const nameIsUrl = !!asDomain(name) && /[./]/.test(name)
+  const label = nameIsUrl && domain ? domain.replace(/\.[a-z.]+$/i, '').replace(/[-_]+/g, ' ').trim() : name
+  return { name: label || name, domain: domain || (cp.domain || '').trim() }
+}
 
 const BAR_COLORS = ['#6d28d9', '#0369a1', '#ea580c', '#0d9488', '#b45309', '#64748b']
 
@@ -106,8 +133,9 @@ export default function BrandVisibilityPage() {
 
   async function saveCampaign(c: Campaign) {
     const payload = {
-      master_client_id: c.master_client_id, name: c.name.trim(), brand: c.brand.trim(), brand_domain: c.brand_domain?.trim() || null,
-      competitors: c.competitors.filter(x => x.name.trim() || x.domain.trim()),
+      master_client_id: c.master_client_id, name: c.name.trim(), brand: c.brand.trim(),
+      brand_domain: asDomain(c.brand_domain) || c.brand_domain?.trim() || null,
+      competitors: c.competitors.filter(x => x.name.trim() || x.domain.trim()).map(tidyCompetitor),
       models: c.models, probes: c.probes || [], country: c.country, niche: c.niche?.trim() || null, prompts: c.prompts, updated_at: new Date().toISOString(),
     }
     if (c.id) await supabase.from('brand_radar_campaigns').update(payload).eq('id', c.id)
@@ -350,6 +378,74 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
   )
 }
 
+// Brand x platform matrix. Deliberately NOT one table across both data kinds:
+// observed cells are share of voice, probe cells are appearance rate, and a
+// column averaging the two would not be sourceable in a client report.
+function PlatformMatrix({ groups, brands }: {
+  groups: { title: string; hint: string; accent: string; metric: string; platforms: PlatformShares[]; total?: { brand: string; share: number }[] }[]
+  brands: { name: string; isClient: boolean }[]
+}) {
+  const live = groups.filter(g => g.platforms.length > 0)
+  if (live.length === 0) return null
+  return (
+    <div style={{ ...card, padding: 16 }}>
+      <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>Brand visibility by platform</div>
+      <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 12 }}>
+        The two groups measure different things and are kept apart on purpose. There is no combined figure across them.
+      </div>
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+          <thead>
+            <tr>
+              <th style={{ padding: '4px 8px' }} />
+              {live.map(g => (
+                <th key={g.title} colSpan={g.platforms.length + (g.total ? 1 : 0)} style={{ padding: '4px 8px', textAlign: 'left', fontSize: 10, textTransform: 'uppercase', letterSpacing: '.06em', color: g.accent, borderBottom: `2px solid ${g.accent}` }}>
+                  {g.title} <span style={{ textTransform: 'none', letterSpacing: 0, color: '#94a3b8', fontWeight: 400 }}>· {g.metric}</span>
+                </th>
+              ))}
+            </tr>
+            <tr style={{ color: '#71717a', fontSize: 10, borderBottom: '1px solid #e2e8f0' }}>
+              <th style={{ padding: '6px 8px', textAlign: 'left' }}>Brand</th>
+              {live.flatMap(g => [
+                ...g.platforms.map(p => <th key={g.title + p.platform} style={{ padding: '6px 8px', textAlign: 'right', whiteSpace: 'nowrap' }}>{p.platform}<div style={{ fontWeight: 400, color: '#cbd5e1' }}>{p.responses}</div></th>),
+                ...(g.total ? [<th key={g.title + '-total'} style={{ padding: '6px 8px', textAlign: 'right', whiteSpace: 'nowrap' }}>All {g.title.toLowerCase()}</th>] : []),
+              ])}
+            </tr>
+          </thead>
+          <tbody>
+            {brands.map(b => (
+              <tr key={b.name} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                <td style={{ padding: '6px 8px', whiteSpace: 'nowrap', fontWeight: b.isClient ? 600 : 400, color: b.isClient ? '#0f766e' : '#334155' }}>{b.name}{b.isClient ? ' (you)' : ''}</td>
+                {live.flatMap(g => [
+                  ...g.platforms.map(p => {
+                    const s = p.shares.find(x => x.brand === b.name)
+                    return <Cell key={g.title + p.platform + b.name} v={s?.share ?? 0} isClient={b.isClient} accent={g.accent} />
+                  }),
+                  ...(g.total ? [<Cell key={g.title + 'total' + b.name} v={g.total.find(t => t.brand === b.name)?.share ?? 0} isClient={b.isClient} accent={g.accent} strong />] : []),
+                ])}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {live.some(g => g.platforms.some(p => p.platform === 'Google AI Overview')) && (
+        <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 10, lineHeight: 1.5 }}>
+          DataForSEO returns its brand_entities field for ChatGPT only, so the Google AI Overview column is derived from brand names in the answer text and cited domains. It may read differently from the ChatGPT column for that reason, not because visibility genuinely differs.
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Cell({ v, isClient, accent, strong }: { v: number; isClient: boolean; accent: string; strong?: boolean }) {
+  return (
+    <td style={{ padding: '6px 8px', textAlign: 'right', fontVariantNumeric: 'tabular-nums', position: 'relative', background: strong ? '#fafafa' : undefined }}>
+      <div style={{ position: 'absolute', inset: '3px 4px', background: v > 0 ? accent : 'transparent', opacity: v > 0 ? Math.max(0.12, Math.min(1, v / 100)) * 0.5 : 0, borderRadius: 4 }} />
+      <span style={{ position: 'relative', fontWeight: isClient || strong ? 600 : 400, color: v > 0 ? '#18181b' : '#cbd5e1' }}>{v}%</span>
+    </td>
+  )
+}
+
 // Probe results live in their own block, visually separated, because an
 // appearance rate from prompts we sent is not comparable with observed share of
 // voice. Merging them would put an unsourceable number in a client report.
@@ -459,6 +555,12 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
 
       {report.capped && <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '8px 12px', borderRadius: 8 }}>Only the first 5 competitors were included (per-run cost cap).</div>}
 
+      {report.sov.filter(s => !s.isClient).length > 0 && report.sov.every(s => s.isClient || s.mentions === 0) && (
+        <div style={{ fontSize: 12, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', padding: '10px 12px', borderRadius: 8 }}>
+          <strong style={{ fontWeight: 600 }}>Every competitor scored zero.</strong> That usually means a data problem, not dominance. Check each competitor has a real brand name and a bare domain (example.com, not a full URL) in the campaign, then re-run. Treat the share of voice above as unreliable until it is fixed.
+        </div>
+      )}
+
       {/* Scorecards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12 }}>
         <div style={{ ...card, padding: 14 }}><div style={eyebrow}>Your Share of Voice</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.client_sov}%</div><div style={{ fontSize: 11, color: '#94a3b8' }}>rank #{clientRank} of {report.sov.length}</div></div>
@@ -491,6 +593,24 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
           ))}
         </div>
       </div>
+
+      <PlatformMatrix
+        brands={report.brands}
+        groups={[
+          {
+            title: 'Observed', accent: '#0369a1', metric: 'share of voice',
+            hint: 'Real prompts people asked',
+            platforms: report.sov_by_platform || [],
+            total: report.sov.map(s => ({ brand: s.brand, share: s.share })),
+          },
+          {
+            title: 'Probes', accent: '#6d28d9', metric: 'appearance rate',
+            hint: 'Prompts we sent ourselves',
+            platforms: report.probe?.by_platform || [],
+            total: report.probe?.appearance.map(a => ({ brand: a.brand, share: a.rate })),
+          },
+        ]}
+      />
 
       <SovTrend trend={trend} />
 
