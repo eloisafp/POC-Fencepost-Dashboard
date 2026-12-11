@@ -47,6 +47,8 @@ type Report = {
   topic_error?: string | null
   brand_lookup_responses?: number
   capped?: boolean
+  tracked_count?: number
+  looked_up_count?: number
   probe?: ProbeBlock | null
 }
 type RunSnapshot = { id: number; client_sov: number | null; total_mentions: number | null; created_at: string }
@@ -325,7 +327,9 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
           ))}
         </div>
         <button className={btnLight} style={{ marginTop: 8, height: 32 }} onClick={() => set({ competitors: [...c.competitors, { name: '', domain: '' }] })}>+ Add competitor</button>
-        <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>Up to 5 competitors are used per run (cost cap).</div>
+        <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4, lineHeight: 1.55 }}>
+          All competitors are scored. The first 5 also get a paid lookup in the observed index, at about $0.20 each. Beyond that they are matched inside answers already fetched, which is free, so adding a competitor you found in the citations costs nothing on the probe side.
+        </div>
       </div>
 
       <div>
@@ -595,7 +599,11 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
         <button className={btnDark} disabled={running} onClick={onRerun} style={{ marginLeft: 'auto' }}>{running ? 'Running…' : '▶ Re-run'}</button>
       </div>
 
-      {report.capped && <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '8px 12px', borderRadius: 8 }}>Only the first 5 competitors were included (per-run cost cap).</div>}
+      {report.capped && (
+        <div style={{ fontSize: 12, color: '#64748b', background: '#f8fafc', border: '1px solid #e2e8f0', padding: '8px 12px', borderRadius: 8, lineHeight: 1.55 }}>
+          All {report.tracked_count} brands are scored. The first {report.looked_up_count} also got a paid lookup in the observed index, which is where the per-run cost sits. The rest are matched inside answers already fetched, which is free and changes nothing about how they are scored on the probe side.
+        </div>
+      )}
 
       {hlRows.filter(r => !r.isClient).length > 0 && hlRows.every(r => r.isClient || r.hits === 0) && (
         <div style={{ fontSize: 12, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', padding: '10px 12px', borderRadius: 8, lineHeight: 1.55 }}>

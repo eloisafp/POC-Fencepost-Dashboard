@@ -10,7 +10,8 @@ import { runProbes, type ProbeResponse } from '../../../../lib/brand-visibility/
 // domains/pages, and the AI responses. Saves a snapshot row for the trend line.
 export const maxDuration = 300
 
-const MAX_BRANDS = 6         // client + up to 5 competitors per run (cost cap)
+const MAX_BRANDS = 6         // brands given a PAID observed lookup (~$0.20 each)
+const MAX_TRACKED = 25       // brands matched in answers already fetched (free)
 const PER_BRAND_LIMIT = 50   // rows per search_mentions call
 const MIN_BALANCE = 0.30
 const MAX_PROBE_PROMPTS = 25 // probes are billed per prompt per platform
@@ -77,17 +78,23 @@ export async function POST(req: NextRequest) {
     const { data: c, error: cErr } = await sb.from('brand_radar_campaigns').select('*').eq('id', campaign_id).single()
     if (cErr || !c) return Response.json({ error: 'Campaign not found' }, { status: 404 })
 
-    // Tracked brands: client first, then competitors (capped)
+    // Every tracked brand, client first. The cap below is a COST cap and so
+    // applies only to the paid per-brand lookup. Matching a brand inside answers
+    // already fetched is free, so probes, the topic pool and the matrix all use
+    // the full list: tracking a competitor you discovered costs nothing.
     const competitors: { name: string; domain?: string }[] = Array.isArray(c.competitors) ? c.competitors : []
     const brands: Brand[] = [
       normaliseBrand(c.brand, c.brand_domain || null, true),
-      ...competitors.slice(0, MAX_BRANDS - 1).map(cp => normaliseBrand(cp.name, cp.domain || null, false)),
+      ...competitors.slice(0, MAX_TRACKED - 1).map(cp => normaliseBrand(cp.name, cp.domain || null, false)),
     ].filter(b => b.name || b.domain)
+
+    // Only these are looked up in the observed index, at ~$0.20 each.
+    const lookupBrands = brands.slice(0, MAX_BRANDS)
 
     // A brand with neither a usable domain nor a plausible name can never match
     // and would silently deflate everyone else's share. Surface it instead.
     const unusable = brands.filter(b => !b.domain && b.name.trim().length < 3).map(b => b.name)
-    const capped = competitors.length > MAX_BRANDS - 1
+    const capped = brands.length > MAX_BRANDS
 
     // Observed half is optional: a campaign may run probes only, in which case
     // DataForSEO is never touched and its balance is irrelevant.
@@ -109,10 +116,10 @@ export async function POST(req: NextRequest) {
         return Response.json({ error: `Could not reach DataForSEO: ${e.message}` }, { status: 502 })
       }
       const topicCount = Math.min(topicKeywords.length, MAX_TOPIC_KEYWORDS)
-      const estCost = brands.length * estCostPerBrand + topicCount * estCostPerTopicKeyword
+      const estCost = lookupBrands.length * estCostPerBrand + topicCount * estCostPerTopicKeyword
       if (balance < Math.max(MIN_BALANCE, estCost)) {
         return Response.json({
-          error: `DataForSEO balance is $${balance.toFixed(2)} — this run needs about $${estCost.toFixed(2)} (${brands.length} brands, ${topicCount} topic keyword${topicCount === 1 ? '' : 's'}). Add funds and try again.`,
+          error: `DataForSEO balance is $${balance.toFixed(2)} — this run needs about $${estCost.toFixed(2)} (${lookupBrands.length} brands, ${topicCount} topic keyword${topicCount === 1 ? '' : 's'}). Add funds and try again.`,
           low_balance: true, balance, est_cost: estCost,
         }, { status: 402 })
       }
@@ -152,7 +159,7 @@ export async function POST(req: NextRequest) {
       // Pass 2, per-brand reverse lookup. Good at finding where a brand is
       // cited and which pages AI pulls from. NOT a fair basis for share,
       // because the pool is assembled from the brands themselves.
-      for (const b of brands) {
+      for (const b of lookupBrands) {
         const target = b.domain ? [{ domain: b.domain }] : [{ keyword: b.name }]
         try {
           const { items, cost: c2 } = await searchMentions(target, { locationName: c.country, platform, limit: PER_BRAND_LIMIT })
@@ -421,7 +428,10 @@ export async function POST(req: NextRequest) {
       topic_pool_size: topicItems.length,
       topic_error: topicError,
       brand_lookup_responses: responses.length,
-      capped, probe,
+      capped,
+      tracked_count: brands.length,
+      looked_up_count: lookupBrands.length,
+      probe,
       unusable_brands: unusable,
     }
 
