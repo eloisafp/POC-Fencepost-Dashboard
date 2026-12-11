@@ -101,6 +101,31 @@ export async function POST(req: NextRequest) {
     const models: string[] = Array.isArray(c.models) ? c.models : []
     const doObserved = models.length > 0
 
+    // A campaign saved before a platform was retired still names it. runProbes
+    // drops unknown ids, which would otherwise look like the platform ran and
+    // found nothing, so report them instead.
+    const savedProbeIds: string[] = Array.isArray(c.probes) ? c.probes : []
+    const retiredProbes = savedProbeIds.filter(id => !PROBE_PLATFORMS.some(p => p.id === id))
+    const probeIds = savedProbeIds.filter(id => PROBE_PLATFORMS.some(p => p.id === id))
+    const allPrompts: string[] = (Array.isArray(c.prompts) ? c.prompts : []).filter(Boolean)
+
+    // Refuse a run that cannot produce data, BEFORE anything is spent or saved.
+    // Otherwise it would store a report of zeroes, and a zero meaning "not
+    // measured" is indistinguishable from one meaning "not visible" once it is
+    // sitting in the report. Say which box is missing instead.
+    const doProbes = probeIds.length > 0 && allPrompts.length > 0
+    if (!doObserved && !doProbes) {
+      const why = probeIds.length === 0
+        ? (retiredProbes.length > 0
+            ? `the only platform${retiredProbes.length === 1 ? '' : 's'} selected (${retiredProbes.join(', ')}) ${retiredProbes.length === 1 ? 'is' : 'are'} no longer offered`
+            : 'no AI platform is selected')
+        : 'this campaign has no prompts, and probes need prompts to send'
+      return Response.json({
+        error: `Nothing to run: ${why}. Add prompts and tick a probe platform, or tick ChatGPT or Google AI Overview to use the observed index. Nothing was run or billed.`,
+        nothing_to_run: true,
+      }, { status: 400 })
+    }
+
     const topicKeywords: string[] = (Array.isArray(c.topic_keywords) ? c.topic_keywords : [])
       .map((k: unknown) => String(k || '').trim()).filter(Boolean)
 
@@ -278,17 +303,10 @@ export async function POST(req: NextRequest) {
     // ---- Direct probes (OpenRouter) -------------------------------------
     // Separate source, separate numbers. These say what a model answers when
     // we ask it, not how often anyone asks. Never folded into `sov`.
-    // A campaign saved before a platform was retired still names it. runProbes
-    // drops unknown ids, which would otherwise look like the platform ran and
-    // found nothing, so report them instead.
-    const savedProbeIds: string[] = Array.isArray(c.probes) ? c.probes : []
-    const retiredProbes = savedProbeIds.filter(id => !PROBE_PLATFORMS.some(p => p.id === id))
-    const probeIds = savedProbeIds.filter(id => PROBE_PLATFORMS.some(p => p.id === id))
-    const allPrompts: string[] = (Array.isArray(c.prompts) ? c.prompts : []).filter(Boolean)
     let probe: Record<string, unknown> | null = null
     const pDom = new Map<string, number>()
 
-    if (probeIds.length > 0 && allPrompts.length > 0) {
+    if (doProbes) {
       const prompts = allPrompts.slice(0, MAX_PROBE_PROMPTS)
       let probeResponses: ProbeResponse[] = []
       try {

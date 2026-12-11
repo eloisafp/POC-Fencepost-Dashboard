@@ -145,7 +145,12 @@ export default function BrandVisibilityPage() {
   }
 
   function newCampaign() {
-    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: ['chat_gpt', 'google'], probes: [], country: 'United States', niche: '', prompts: [], topic_keywords: [] })
+    // Probes on, observed off. Fencepost clients are mostly local service
+    // businesses, and the observed index is country-level, so it cannot see
+    // them: defaulting to it produced a row of zeroes that read as "invisible"
+    // when it meant "not measured". Observed is two checkboxes away for a
+    // national client, where it is the better half.
+    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: [], probes: ['perplexity'], country: 'United States', niche: '', prompts: [], topic_keywords: [] })
     setView('edit')
     setError(null)
   }
@@ -321,7 +326,17 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
 
   const probePrompts = Math.min(c.prompts.length, 25)
   const probeEstimate = (c.probes || []).reduce((s, id) => s + (PROBES.find(p => p.id === id)?.cost ?? 0) * probePrompts, 0)
-  const canSave = c.name.trim() && c.brand.trim() && (c.models.length > 0 || (c.probes || []).length > 0)
+  // Probes with no prompts produce nothing, so that combination is not a valid
+  // campaign even though a platform is ticked. Catch it here, where the fix is
+  // in front of the user, rather than at run time.
+  const willProbe = (c.probes || []).length > 0 && c.prompts.length > 0
+  const willObserve = c.models.length > 0
+  const runnable = willProbe || willObserve
+  const blockedWhy = runnable ? null
+    : (c.probes || []).length > 0
+      ? 'Add prompts, or tick ChatGPT or Google AI Overview. Probes need prompts to send.'
+      : 'Tick a probe platform and add prompts, or tick ChatGPT or Google AI Overview.'
+  const canSave = !!(c.name.trim() && c.brand.trim() && runnable)
 
   return (
     <div style={{ ...card, padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -468,6 +483,9 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
         <button className={btnLight} onClick={onCancel}>Cancel</button>
         <button className={btnDark} disabled={!canSave} onClick={() => onSave(c)}>Save campaign</button>
+        {blockedWhy && c.name.trim() && c.brand.trim() && (
+          <span style={{ fontSize: 11, color: '#92400e' }}>{blockedWhy}</span>
+        )}
       </div>
     </div>
   )
