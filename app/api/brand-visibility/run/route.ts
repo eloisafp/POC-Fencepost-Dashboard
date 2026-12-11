@@ -14,6 +14,11 @@ const MAX_BRANDS = 6         // client + up to 5 competitors per run (cost cap)
 const PER_BRAND_LIMIT = 50   // rows per search_mentions call
 const MIN_BALANCE = 0.30
 const MAX_PROBE_PROMPTS = 25 // probes are billed per prompt per platform
+// Each topic keyword is its own billed request ($0.10 + $0.001/row), so these
+// two numbers set the cost of the topic pass: keywords x (0.10 + limit/1000).
+const MAX_TOPIC_KEYWORDS = 5
+const TOPIC_LIMIT = 100
+const estCostPerTopicKeyword = 0.10 + TOPIC_LIMIT * 0.001
 
 // Rough per-brand cost: $0.10 request + rows * $0.001
 const estCostPerBrand = 0.10 + PER_BRAND_LIMIT * 0.001
@@ -89,19 +94,25 @@ export async function POST(req: NextRequest) {
     const models: string[] = Array.isArray(c.models) ? c.models : []
     const doObserved = models.length > 0
 
+    const topicKeywords: string[] = (Array.isArray(c.topic_keywords) ? c.topic_keywords : [])
+      .map((k: unknown) => String(k || '').trim()).filter(Boolean)
+
     let balance = 0
     let cost = 0
     const perBrandItems: { brand: Brand; items: MentionItem[] }[] = []
+    let topicItems: MentionItem[] = []
+    let topicError: string | null = null
 
     if (doObserved) {
       // Balance guard
       try { balance = await getBalance() } catch (e: any) {
         return Response.json({ error: `Could not reach DataForSEO: ${e.message}` }, { status: 502 })
       }
-      const estCost = brands.length * estCostPerBrand
+      const topicCount = Math.min(topicKeywords.length, MAX_TOPIC_KEYWORDS)
+      const estCost = brands.length * estCostPerBrand + topicCount * estCostPerTopicKeyword
       if (balance < Math.max(MIN_BALANCE, estCost)) {
         return Response.json({
-          error: `DataForSEO balance is $${balance.toFixed(2)} — this run needs about $${estCost.toFixed(2)} (${brands.length} brands). Add funds and try again.`,
+          error: `DataForSEO balance is $${balance.toFixed(2)} — this run needs about $${estCost.toFixed(2)} (${brands.length} brands, ${topicCount} topic keyword${topicCount === 1 ? '' : 's'}). Add funds and try again.`,
           low_balance: true, balance, est_cost: estCost,
         }, { status: 402 })
       }
@@ -110,7 +121,37 @@ export async function POST(req: NextRequest) {
       // send it when exactly one is ticked.
       const platform = models.length === 1 ? models[0] : undefined
 
-      // Query mentions per brand (prefer domain target; fall back to brand name)
+      // Pass 1, the topic pool. Questions selected by subject, so the
+      // denominator is identical for every brand. This is what share of voice
+      // is computed from when it is available.
+      // One request per keyword. Targets within a single request are ANDed, so
+      // sending them together returns only questions containing every keyword
+      // (verified live 2026-12-11: "headstone" 3365 rows, "headstone" plus
+      // "grave marker" 9 rows). Union the separate results instead.
+      if (topicKeywords.length > 0) {
+        const seen = new Set<string>()
+        for (const k of topicKeywords.slice(0, MAX_TOPIC_KEYWORDS)) {
+          try {
+            const { items, cost: c1 } = await searchMentions(
+              [{ keyword: k, searchScope: ['question'] }],
+              { locationName: c.country, platform, limit: TOPIC_LIMIT },
+            )
+            cost += c1
+            for (const it of items) {
+              const key = `${(it.question || '').toLowerCase()}|${it.model_name || ''}`
+              if (seen.has(key)) continue
+              seen.add(key)
+              topicItems.push(it)
+            }
+          } catch (e: any) {
+            topicError = e?.message || `Topic lookup failed for "${k}"`
+          }
+        }
+      }
+
+      // Pass 2, per-brand reverse lookup. Good at finding where a brand is
+      // cited and which pages AI pulls from. NOT a fair basis for share,
+      // because the pool is assembled from the brands themselves.
       for (const b of brands) {
         const target = b.domain ? [{ domain: b.domain }] : [{ keyword: b.name }]
         try {
@@ -135,12 +176,18 @@ export async function POST(req: NextRequest) {
     }
     const responses = [...respMap.values()]
 
-    // Per-brand mentions + only-you/both/only-competitor from brand_entities
+    const client = brands.find(b => b.isClient)!
+
+    // Share of voice comes from the topic pool when there is one. Falling back
+    // to the brand union is flagged, because in that pool a brand's share is
+    // partly an artefact of it having supplied the responses being counted.
+    const sovPool = topicItems.length > 0 ? topicItems : responses
+    const sovBasis: 'topic' | 'brand_union' = topicItems.length > 0 ? 'topic' : 'brand_union'
+
     const mentions: Record<string, number> = {}
     brands.forEach(b => { mentions[b.name] = 0 })
     let onlyClient = 0, both = 0, onlyComp = 0
-    const client = brands.find(b => b.isClient)!
-    for (const r of responses) {
+    for (const r of sovPool) {
       const present = brands.filter(b => brandPresent(b, r))
       present.forEach(b => { mentions[b.name]++ })
       const clientIn = present.some(b => b.isClient)
@@ -152,7 +199,11 @@ export async function POST(req: NextRequest) {
     const totalMentions = Object.values(mentions).reduce((a, b) => a + b, 0)
     const sov = brands.map(b => ({
       brand: b.name, isClient: b.isClient, mentions: mentions[b.name],
+      // share: of all brand mentions counted, how many were this brand. Sums to 100.
       share: totalMentions ? Math.round((mentions[b.name] / totalMentions) * 1000) / 10 : 0,
+      // rate: of the answers in the pool, how many named this brand. Does not
+      // sum to 100, because brands co-occur. Easier to defend out loud.
+      rate: sovPool.length ? Math.round((mentions[b.name] / sovPool.length) * 1000) / 10 : 0,
     })).sort((a, b) => b.mentions - a.mentions)
     const clientSov = sov.find(s => s.isClient)?.share ?? 0
 
@@ -164,9 +215,9 @@ export async function POST(req: NextRequest) {
       if (p === 'google') return 'Google AI Overview'
       return r.model_name || r.platform || 'Unknown'
     }
-    const obsPlatforms = [...new Set(responses.map(obsLabel))].sort()
+    const obsPlatforms = [...new Set(sovPool.map(obsLabel))].sort()
     const sovByPlatform = obsPlatforms.map(platform => {
-      const subset = responses.filter(r => obsLabel(r) === platform)
+      const subset = sovPool.filter(r => obsLabel(r) === platform)
       const counts: Record<string, number> = {}
       brands.forEach(b => { counts[b.name] = 0 })
       for (const r of subset) brands.filter(b => brandPresent(b, r)).forEach(b => { counts[b.name]++ })
@@ -182,10 +233,18 @@ export async function POST(req: NextRequest) {
       }
     })
 
-    // Cited domains + pages across all responses
+    // Cited domains and pages are counts, not shares, so the widest pool is the
+    // most useful: both passes together, deduped by question.
+    const citeSeen = new Set<string>()
+    const citePool = [...sovPool, ...responses].filter(r => {
+      const k = `${(r.question || '').toLowerCase()}|${r.model_name || ''}`
+      if (citeSeen.has(k)) return false
+      citeSeen.add(k)
+      return true
+    })
     const domCount = new Map<string, number>()
     const pageCount = new Map<string, number>()
-    for (const r of responses) {
+    for (const r of citePool) {
       const seenDom = new Set<string>(), seenPage = new Set<string>()
       for (const s of r.sources || []) {
         if (s.domain && !seenDom.has(s.domain)) { seenDom.add(s.domain); domCount.set(s.domain, (domCount.get(s.domain) || 0) + 1) }
@@ -195,8 +254,9 @@ export async function POST(req: NextRequest) {
     const citedDomains = [...domCount.entries()].map(([domain, responses]) => ({ domain, responses, isClient: domMatch(domain, client.domain) })).sort((a, b) => b.responses - a.responses).slice(0, 25)
     const citedPages = [...pageCount.entries()].map(([url, responses]) => ({ url, responses, isClient: domMatch((url.replace(/^https?:\/\//, '').split('/')[0]), client.domain) })).sort((a, b) => b.responses - a.responses).slice(0, 25)
 
-    // AI responses list (top by volume), with which tracked brands appear + sources
-    const aiResponses = responses
+    // Listed from the same pool the percentages come from, so the table
+    // reconciles with the matrix above it.
+    const aiResponses = sovPool
       .sort((a, b) => (b.ai_search_volume ?? 0) - (a.ai_search_volume ?? 0))
       .slice(0, 50)
       .map(r => ({
@@ -291,6 +351,11 @@ export async function POST(req: NextRequest) {
       sov, mentions_breakdown: { onlyClient, both, onlyComp }, total_mentions: totalMentions,
       cited_domains: citedDomains, cited_pages: citedPages, ai_responses: aiResponses,
       sov_by_platform: sovByPlatform,
+      sov_basis: sovBasis,
+      topic_keywords: topicKeywords.slice(0, MAX_TOPIC_KEYWORDS),
+      topic_pool_size: topicItems.length,
+      topic_error: topicError,
+      brand_lookup_responses: responses.length,
       capped, probe,
       unusable_brands: unusable,
     }

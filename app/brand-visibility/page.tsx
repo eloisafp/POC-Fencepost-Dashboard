@@ -17,8 +17,9 @@ type Campaign = {
   country: string
   niche: string | null
   prompts: string[]
+  topic_keywords: string[]
 }
-type Sov = { brand: string; isClient: boolean; mentions: number; share: number }
+type Sov = { brand: string; isClient: boolean; mentions: number; share: number; rate?: number }
 type Source = { domain: string | null; url: string | null; title: string | null }
 type AiResponse = { question: string; model: string | null; ai_search_volume: number | null; client_mentioned: boolean; brands: string[]; sources: Source[] }
 type Report = {
@@ -31,6 +32,11 @@ type Report = {
   cited_pages: { url: string; responses: number; isClient: boolean }[]
   ai_responses: AiResponse[]
   sov_by_platform?: PlatformShares[]
+  sov_basis?: 'topic' | 'brand_union'
+  topic_keywords?: string[]
+  topic_pool_size?: number
+  topic_error?: string | null
+  brand_lookup_responses?: number
   capped?: boolean
   probe?: ProbeBlock | null
 }
@@ -126,7 +132,7 @@ export default function BrandVisibilityPage() {
   }
 
   function newCampaign() {
-    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: ['chat_gpt', 'google'], probes: [], country: 'United States', niche: '', prompts: [] })
+    setEditing({ id: 0, master_client_id: null, name: '', brand: '', brand_domain: '', competitors: [{ name: '', domain: '' }], models: ['chat_gpt', 'google'], probes: [], country: 'United States', niche: '', prompts: [], topic_keywords: [] })
     setView('edit')
     setError(null)
   }
@@ -136,7 +142,9 @@ export default function BrandVisibilityPage() {
       master_client_id: c.master_client_id, name: c.name.trim(), brand: c.brand.trim(),
       brand_domain: asDomain(c.brand_domain) || c.brand_domain?.trim() || null,
       competitors: c.competitors.filter(x => x.name.trim() || x.domain.trim()).map(tidyCompetitor),
-      models: c.models, probes: c.probes || [], country: c.country, niche: c.niche?.trim() || null, prompts: c.prompts, updated_at: new Date().toISOString(),
+      models: c.models, probes: c.probes || [], country: c.country, niche: c.niche?.trim() || null, prompts: c.prompts,
+      topic_keywords: (c.topic_keywords || []).map(k => k.trim()).filter(Boolean).slice(0, 10),
+      updated_at: new Date().toISOString(),
     }
     if (c.id) await supabase.from('brand_radar_campaigns').update(payload).eq('id', c.id)
     else await supabase.from('brand_radar_campaigns').insert(payload)
@@ -351,6 +359,21 @@ function CampaignEditor({ clients, initial, onCancel, onSave }: {
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
         <div><label style={label}>Country</label><input className={inp} value={c.country} onChange={e => set({ country: e.target.value })} /></div>
+      </div>
+
+      <div>
+        <label style={label}>Topic keywords for share of voice ({(c.topic_keywords || []).length}/5) — comma separated</label>
+        <input
+          className={inp}
+          value={(c.topic_keywords || []).join(', ')}
+          onChange={e => set({ topic_keywords: e.target.value.split(',').map(s => s.trim()).filter(Boolean).slice(0, 5) })}
+          placeholder="e.g. headstone, grave marker, cemetery memorial"
+        />
+        <div style={{ fontSize: 11, color: (c.topic_keywords || []).length === 0 ? '#92400e' : '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>
+          {(c.topic_keywords || []).length === 0
+            ? 'Without these, share of voice comes from the per-brand lookup, where each brand partly supplies the answers it is scored on. That inflates whoever has the most coverage. Add topic keywords for a comparable number.'
+            : `Each keyword is matched against the question text and queried separately, then merged. Adds about $${((c.topic_keywords || []).length * 0.20).toFixed(2)} per run. Use commercial terms: broad words pull the wrong questions (monument returns Washington Monument tourism).`}
+        </div>
       </div>
 
       <div>
@@ -572,10 +595,23 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, alignItems: 'start' }}>
         {/* Share of Voice */}
         <div style={{ ...card, padding: 16 }}>
-          <div style={{ fontWeight: 600, marginBottom: 12, fontSize: 13 }}>Share of Voice</div>
+          <div style={{ fontWeight: 600, marginBottom: 2, fontSize: 13 }}>Share of Voice</div>
+          {report.sov_basis === 'topic' ? (
+            <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>
+              Across {report.topic_pool_size} answers to questions about {(report.topic_keywords || []).join(', ') || 'your topics'}. Same denominator for every brand.
+            </div>
+          ) : (
+            <div style={{ fontSize: 11, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 9px', borderRadius: 6, marginBottom: 10, lineHeight: 1.5 }}>
+              Calculated from the per-brand lookup, not a neutral pool. Each brand partly supplied the answers it is scored on, so whoever has the most coverage reads high. Add topic keywords to the campaign for a comparable figure.
+            </div>
+          )}
+          {report.topic_error && <div style={{ fontSize: 11, color: '#b91c1c', marginBottom: 8 }}>Topic lookup failed: {report.topic_error}</div>}
           {report.sov.map((s, i) => (
             <div key={s.brand} style={{ marginBottom: 9 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}><span style={{ fontWeight: s.isClient ? 600 : 400 }}>{s.brand}{s.isClient ? ' (you)' : ''}</span><span style={{ fontWeight: 600 }}>{s.share}%</span></div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
+                <span style={{ fontWeight: s.isClient ? 600 : 400 }}>{s.brand}{s.isClient ? ' (you)' : ''}</span>
+                <span style={{ fontWeight: 600 }}>{s.share}%{typeof s.rate === 'number' && <span style={{ fontWeight: 400, color: '#94a3b8' }}> · named in {s.rate}%</span>}</span>
+              </div>
               <div style={{ background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(s.share / maxSov) * 100}%`, background: s.isClient ? '#0d9488' : BAR_COLORS[(i + 1) % BAR_COLORS.length], height: 8, borderRadius: 99 }} /></div>
             </div>
           ))}

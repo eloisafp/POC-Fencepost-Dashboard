@@ -204,13 +204,27 @@ export type MentionItem = {
 // questions/answers where they appear, with cited sources + the brands named
 // (brand_entities). One request = $0.10 + $0.001/row. platform: 'chat_gpt' |
 // 'google' | undefined (both). Verified live 2026-07-27.
+// `searchScope` narrows where a target must match, and MUST be an array even
+// for one value (a string returns 40501). For a keyword target the accepted
+// values are any (default), question, answer, brand_entities and
+// fan_out_queries; for a domain or URL target, any, sources and search_results.
+// Scoping keywords to ['question'] is what makes a topic pool neutral: the
+// questions are selected by subject, not by which brands happen to appear in
+// the answers, so every brand faces the same denominator.
+//
+// WARNING: multiple entries in `targets` are ANDed, not ORed. Verified live
+// 2026-12-11: "headstone" returned 3365 rows, "headstone" plus "grave marker"
+// returned 9. To union several keywords, call this once per keyword.
 export async function searchMentions(
-  targets: { domain?: string; keyword?: string }[],
+  targets: { domain?: string; keyword?: string; searchScope?: string[] }[],
   opts: { locationName?: string; languageName?: string; platform?: string; limit?: number } = {},
 ): Promise<{ items: MentionItem[]; cost: number }> {
   const target = targets
     .filter(t => t.domain || t.keyword)
-    .map(t => (t.domain ? { domain: t.domain, search_filter: 'include' } : { keyword: t.keyword, search_filter: 'include' }))
+    .map(t => {
+      const base = t.domain ? { domain: t.domain } : { keyword: t.keyword }
+      return { ...base, search_filter: 'include', ...(t.searchScope ? { search_scope: t.searchScope } : {}) }
+    })
   if (target.length === 0) return { items: [], cost: 0 }
   const body: any = {
     target,
