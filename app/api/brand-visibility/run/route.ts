@@ -205,7 +205,7 @@ export async function POST(req: NextRequest) {
       // sum to 100, because brands co-occur. Easier to defend out loud.
       rate: sovPool.length ? Math.round((mentions[b.name] / sovPool.length) * 1000) / 10 : 0,
     })).sort((a, b) => b.mentions - a.mentions)
-    const clientSov = sov.find(s => s.isClient)?.share ?? 0
+    const clientSov = sov.find(s => s.isClient)?.share ?? 0 // observed-pool figure, kept inside results.sov
 
     // Per-platform breakdown of the observed half. 'google' always comes back
     // as google_ai_overview, so label it for what it is.
@@ -274,6 +274,7 @@ export async function POST(req: NextRequest) {
     const probeIds: string[] = Array.isArray(c.probes) ? c.probes : []
     const allPrompts: string[] = (Array.isArray(c.prompts) ? c.prompts : []).filter(Boolean)
     let probe: Record<string, unknown> | null = null
+    const pDom = new Map<string, number>()
 
     if (probeIds.length > 0 && allPrompts.length > 0) {
       const prompts = allPrompts.slice(0, MAX_PROBE_PROMPTS)
@@ -291,7 +292,6 @@ export async function POST(req: NextRequest) {
 
         const pMentions: Record<string, number> = {}
         brands.forEach(b => { pMentions[b.name] = 0 })
-        const pDom = new Map<string, number>()
         for (const r of ok) {
           const asItem = { answer: r.answer, sources: r.citations }
           brands.filter(b => brandPresent(b, asItem)).forEach(b => { pMentions[b.name]++ })
@@ -346,7 +346,72 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // ---- Headline figure -------------------------------------------------
+    // Probes first when they ran. Every brand faced the same prompts, so the
+    // denominator is identical by construction, and prompts can be written for
+    // a local market where the observed index has nothing. Topic pool next.
+    // The brand union is last and is never presented as comparable.
+    const probeOk = !!probe && !probe.error && Number(probe.responses_count || 0) > 0
+    const headlineBasis: 'probe' | 'topic' | 'brand_union' = probeOk ? 'probe' : sovBasis
+
+    type HeadlineRow = { brand: string; isClient: boolean; value: number; hits: number }
+    const headlineRows: HeadlineRow[] = probeOk
+      ? (probe!.appearance as { brand: string; isClient: boolean; appearances: number; rate: number }[])
+          .map(a => ({ brand: a.brand, isClient: a.isClient, value: a.rate, hits: a.appearances }))
+      : sov.map(s => ({ brand: s.brand, isClient: s.isClient, value: s.share, hits: s.mentions }))
+
+    const headline = {
+      basis: headlineBasis,
+      // What the number means, so the report never has to guess a label.
+      metric: probeOk ? 'Named in' : 'Share of voice',
+      denominator: probeOk ? Number(probe!.responses_count) : sovPool.length,
+      denominator_label: probeOk ? 'answers to your prompts' : 'answers in the pool',
+      reliable: headlineBasis !== 'brand_union',
+      rows: headlineRows.sort((a, b) => b.value - a.value),
+    }
+    const headlineClient = headline.rows.find(r => r.isClient)?.value ?? 0
+
+    // ---- Competitors AI actually cites -----------------------------------
+    // The tracked competitor list is a guess made when the campaign was set up.
+    // These are the domains AI pulled from, minus platforms and directories,
+    // which is evidence rather than assumption. Tracked ones are marked so the
+    // gap between the two lists is visible.
+    const PLATFORMS = new Set([
+      'google.com', 'youtube.com', 'facebook.com', 'instagram.com', 'linkedin.com', 'reddit.com',
+      'x.com', 'twitter.com', 'tiktok.com', 'pinterest.com', 'quora.com', 'wikipedia.org',
+      'yelp.com', 'bbb.org', 'angi.com', 'angieslist.com', 'thumbtack.com', 'homeadvisor.com',
+      'nextdoor.com', 'tripadvisor.com', 'mapquest.com', 'yellowpages.com', 'manta.com',
+      'chamberofcommerce.com', 'expertise.com', 'birdeye.com', 'amazon.com', 'etsy.com',
+      'findagrave.com', 'legacy.com', 'apple.com', 'bing.com', 'yahoo.com', 'msn.com',
+    ])
+    const isPlatform = (d: string) => PLATFORMS.has(d) || [...PLATFORMS].some(p => d.endsWith('.' + p))
+    const trackedDomains = brands.map(b => b.domain).filter(Boolean) as string[]
+
+    const discMap = new Map<string, { observed: number; probe: number }>()
+    for (const [d, n] of domCount) {
+      discMap.set(d, { observed: n, probe: 0 })
+    }
+    for (const [d, n] of pDom) {
+      const cur = discMap.get(d) || { observed: 0, probe: 0 }
+      cur.probe += n
+      discMap.set(d, cur)
+    }
+    const competitorDiscovery = [...discMap.entries()]
+      .map(([domain, v]) => ({
+        domain,
+        observed: v.observed,
+        probe: v.probe,
+        total: v.observed + v.probe,
+        tracked: trackedDomains.some(t => domMatch(domain, t)),
+        isClient: domMatch(domain, client.domain),
+      }))
+      .filter(d => !d.isClient && !isPlatform(d.domain))
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 20)
+
     const results = {
+      headline,
+      competitor_discovery: competitorDiscovery,
       brands: brands.map(b => ({ name: b.name, domain: b.domain, isClient: b.isClient })),
       sov, mentions_breakdown: { onlyClient, both, onlyComp }, total_mentions: totalMentions,
       cited_domains: citedDomains, cited_pages: citedPages, ai_responses: aiResponses,
@@ -362,10 +427,13 @@ export async function POST(req: NextRequest) {
 
     // Save snapshot for the trend line
     const { data: run } = await sb.from('brand_radar_runs')
-      .insert({ campaign_id, client_sov: clientSov, total_mentions: totalMentions, cost, results })
+      // client_sov stores the headline figure, so results.headline.basis must be
+      // read alongside it: comparing runs computed on different bases is not a
+      // trend, it is two different measurements plotted on one line.
+      .insert({ campaign_id, client_sov: headlineClient, total_mentions: totalMentions, cost, results })
       .select('id, created_at').single()
 
-    return Response.json({ run_id: run?.id, created_at: run?.created_at, client_sov: clientSov, cost, balance, ...results })
+    return Response.json({ run_id: run?.id, created_at: run?.created_at, client_sov: headlineClient, cost, balance, ...results })
   } catch (err: any) {
     console.error('brand-visibility/run error:', err)
     return Response.json({ error: err.message || 'Brand visibility run failed' }, { status: 500 })

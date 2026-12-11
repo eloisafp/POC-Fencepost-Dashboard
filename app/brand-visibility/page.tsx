@@ -32,6 +32,15 @@ type Report = {
   cited_pages: { url: string; responses: number; isClient: boolean }[]
   ai_responses: AiResponse[]
   sov_by_platform?: PlatformShares[]
+  headline?: {
+    basis: 'probe' | 'topic' | 'brand_union'
+    metric: string
+    denominator: number
+    denominator_label: string
+    reliable: boolean
+    rows: { brand: string; isClient: boolean; value: number; hits: number }[]
+  }
+  competitor_discovery?: { domain: string; observed: number; probe: number; total: number; tracked: boolean }[]
   sov_basis?: 'topic' | 'brand_union'
   topic_keywords?: string[]
   topic_pool_size?: number
@@ -564,9 +573,19 @@ function SovTrend({ trend }: { trend: RunSnapshot[] }) {
 function ReportView({ report, campaign, trend, running, onRerun }: {
   report: Report; campaign: Campaign; trend: RunSnapshot[]; running: boolean; onRerun: () => void
 }) {
-  const maxSov = Math.max(...report.sov.map(s => s.share), 1)
+  // Runs saved before the headline block existed fall back to the observed
+  // share, which is what they were actually computed from.
+  const hl = report.headline
+  const hlRows = hl ? hl.rows : report.sov.map(s => ({ brand: s.brand, isClient: s.isClient, value: s.share, hits: s.mentions }))
+  const maxSov = Math.max(...hlRows.map(r => r.value), 1)
   const maxDom = Math.max(...report.cited_domains.map(d => d.responses), 1)
-  const clientRank = report.sov.findIndex(s => s.isClient) + 1
+  const clientRank = hlRows.findIndex(r => r.isClient) + 1
+  const basisNote = !hl ? null
+    : hl.basis === 'probe' ? `Across ${hl.denominator} answers to the prompts you wrote. Every brand faced the same prompts, so the denominator is identical for each.`
+    : hl.basis === 'topic' ? `Across ${hl.denominator} answers to questions about ${(report.topic_keywords || []).join(', ') || 'your topics'}. Same denominator for every brand.`
+    : null
+  const disc = report.competitor_discovery || []
+  const untracked = disc.filter(d => !d.tracked)
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
@@ -578,15 +597,23 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
 
       {report.capped && <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '8px 12px', borderRadius: 8 }}>Only the first 5 competitors were included (per-run cost cap).</div>}
 
-      {report.sov.filter(s => !s.isClient).length > 0 && report.sov.every(s => s.isClient || s.mentions === 0) && (
-        <div style={{ fontSize: 12, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', padding: '10px 12px', borderRadius: 8 }}>
-          <strong style={{ fontWeight: 600 }}>Every competitor scored zero.</strong> That usually means a data problem, not dominance. Check each competitor has a real brand name and a bare domain (example.com, not a full URL) in the campaign, then re-run. Treat the share of voice above as unreliable until it is fixed.
+      {hlRows.filter(r => !r.isClient).length > 0 && hlRows.every(r => r.isClient || r.hits === 0) && (
+        <div style={{ fontSize: 12, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', padding: '10px 12px', borderRadius: 8, lineHeight: 1.55 }}>
+          <strong style={{ fontWeight: 600 }}>Every tracked competitor scored zero.</strong>{' '}
+          {untracked.length > 0
+            ? <>AI did cite other businesses in this market, listed under Competitors AI actually cites below. The tracked list is probably the wrong one rather than the competition being absent.</>
+            : <>That usually means a data problem, not dominance. Check each competitor has a real brand name and a bare domain (example.com, not a full URL), then re-run.</>}
+        </div>
+      )}
+      {hlRows.every(r => r.hits === 0) && (
+        <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '10px 12px', borderRadius: 8, lineHeight: 1.55 }}>
+          <strong style={{ fontWeight: 600 }}>No tracked brand appeared at all.</strong> The pool is real but it is the wrong market. National topic keywords do not surface regional businesses, and this endpoint cannot be narrowed below country level. Write local prompts and run probes instead.
         </div>
       )}
 
       {/* Scorecards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12 }}>
-        <div style={{ ...card, padding: 14 }}><div style={eyebrow}>Your Share of Voice</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.client_sov}%</div><div style={{ fontSize: 11, color: '#94a3b8' }}>rank #{clientRank} of {report.sov.length}</div></div>
+        <div style={{ ...card, padding: 14 }}><div style={eyebrow}>{hl?.basis === 'probe' ? 'You are named in' : 'Your Share of Voice'}</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.client_sov}%</div><div style={{ fontSize: 11, color: '#94a3b8' }}>rank #{clientRank} of {hlRows.length}{hl ? ` · ${hl.denominator_label}` : ''}</div></div>
         <div style={{ ...card, padding: 14 }}><div style={eyebrow}>Total mentions</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.total_mentions}</div><div style={{ fontSize: 11, color: '#94a3b8' }}>across tracked brands</div></div>
         <div style={{ ...card, padding: 14 }}><div style={eyebrow}>You appear alone</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4, color: '#15803d' }}>{report.mentions_breakdown.onlyClient}</div><div style={{ fontSize: 11, color: '#94a3b8' }}>vs {report.mentions_breakdown.onlyComp} competitor-only</div></div>
         <div style={{ ...card, padding: 14 }}><div style={eyebrow}>AI responses</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{report.ai_responses.length}</div><div style={{ fontSize: 11, color: '#94a3b8' }}>questions analyzed</div></div>
@@ -595,24 +622,24 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, alignItems: 'start' }}>
         {/* Share of Voice */}
         <div style={{ ...card, padding: 16 }}>
-          <div style={{ fontWeight: 600, marginBottom: 2, fontSize: 13 }}>Share of Voice</div>
-          {report.sov_basis === 'topic' ? (
-            <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>
-              Across {report.topic_pool_size} answers to questions about {(report.topic_keywords || []).join(', ') || 'your topics'}. Same denominator for every brand.
-            </div>
-          ) : (
+          <div style={{ fontWeight: 600, marginBottom: 2, fontSize: 13 }}>
+            {hl ? hl.metric : 'Share of Voice'}
+            {hl?.basis === 'probe' && <span style={{ fontWeight: 400, color: '#6d28d9', fontSize: 11 }}> — from your prompts</span>}
+          </div>
+          {basisNote && <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>{basisNote}</div>}
+          {hl && !hl.reliable && (
             <div style={{ fontSize: 11, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 9px', borderRadius: 6, marginBottom: 10, lineHeight: 1.5 }}>
-              Calculated from the per-brand lookup, not a neutral pool. Each brand partly supplied the answers it is scored on, so whoever has the most coverage reads high. Add topic keywords to the campaign for a comparable figure.
+              Calculated from the per-brand lookup, not a neutral pool. Each brand partly supplied the answers it is scored on, so whoever has the most coverage reads high. Add prompts, or topic keywords, for a comparable figure.
             </div>
           )}
           {report.topic_error && <div style={{ fontSize: 11, color: '#b91c1c', marginBottom: 8 }}>Topic lookup failed: {report.topic_error}</div>}
-          {report.sov.map((s, i) => (
+          {hlRows.map((s, i) => (
             <div key={s.brand} style={{ marginBottom: 9 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
                 <span style={{ fontWeight: s.isClient ? 600 : 400 }}>{s.brand}{s.isClient ? ' (you)' : ''}</span>
-                <span style={{ fontWeight: 600 }}>{s.share}%{typeof s.rate === 'number' && <span style={{ fontWeight: 400, color: '#94a3b8' }}> · named in {s.rate}%</span>}</span>
+                <span style={{ fontWeight: 600 }}>{s.value}%{hl && <span style={{ fontWeight: 400, color: '#94a3b8' }}> · {s.hits} of {hl.denominator}</span>}</span>
               </div>
-              <div style={{ background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(s.share / maxSov) * 100}%`, background: s.isClient ? '#0d9488' : BAR_COLORS[(i + 1) % BAR_COLORS.length], height: 8, borderRadius: 99 }} /></div>
+              <div style={{ background: '#f1f5f9', borderRadius: 99, height: 8 }}><div style={{ width: `${(s.value / maxSov) * 100}%`, background: s.isClient ? '#0d9488' : BAR_COLORS[(i + 1) % BAR_COLORS.length], height: 8, borderRadius: 99 }} /></div>
             </div>
           ))}
         </div>
@@ -629,6 +656,46 @@ function ReportView({ report, campaign, trend, running, onRerun }: {
           ))}
         </div>
       </div>
+
+      {disc.length > 0 && (
+        <div style={{ ...card, padding: 16 }}>
+          <div style={{ fontWeight: 600, marginBottom: 4, fontSize: 13 }}>
+            Competitors AI actually cites <span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 11 }}>— from citations, not from the campaign list</span>
+          </div>
+          <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 12, lineHeight: 1.55 }}>
+            Businesses AI pulled from when answering, with platforms and directories removed. The tracked list was a guess made when the campaign was set up. This is evidence. Untracked names worth adding are marked.
+          </div>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+            <thead>
+              <tr style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: '.04em', color: '#94a3b8' }}>
+                <th style={{ textAlign: 'left', padding: '0 0 6px' }}>Domain</th>
+                <th style={{ textAlign: 'right', padding: '0 10px 6px', width: 80 }}>Observed</th>
+                <th style={{ textAlign: 'right', padding: '0 10px 6px', width: 80 }}>Probes</th>
+                <th style={{ textAlign: 'left', padding: '0 0 6px', width: 90 }}>In campaign</th>
+              </tr>
+            </thead>
+            <tbody>
+              {disc.slice(0, 12).map(d => (
+                <tr key={d.domain} style={{ borderTop: '1px solid #f1f5f9' }}>
+                  <td style={{ padding: '6px 0', fontWeight: d.tracked ? 400 : 600 }}>{d.domain}</td>
+                  <td style={{ textAlign: 'right', padding: '6px 10px', fontVariantNumeric: 'tabular-nums', color: d.observed ? '#334155' : '#cbd5e1' }}>{d.observed || '—'}</td>
+                  <td style={{ textAlign: 'right', padding: '6px 10px', fontVariantNumeric: 'tabular-nums', color: d.probe ? '#334155' : '#cbd5e1' }}>{d.probe || '—'}</td>
+                  <td style={{ padding: '6px 0' }}>
+                    {d.tracked
+                      ? <span style={{ fontSize: 10, color: '#0369a1', background: '#f0f9ff', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: 99 }}>tracked</span>
+                      : <span style={{ fontSize: 10, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: 99 }}>not tracked</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {untracked.length > 0 && (
+            <div style={{ fontSize: 11, color: '#64748b', marginTop: 10, lineHeight: 1.55 }}>
+              {untracked.length} cited {untracked.length === 1 ? 'business is' : 'businesses are'} not in the campaign. Adding the real ones makes the next run a comparison against who actually shows up.
+            </div>
+          )}
+        </div>
+      )}
 
       <PlatformMatrix
         brands={report.brands}
